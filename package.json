@@ -1,0 +1,38 @@
+{
+  "PtSeedGroup": {
+    "name": "站点保种组",
+    "description": "给 IYUU 未适配站点做辅种：复用 MP 已添加站点的 cookie 搜索种子，按文件清单指纹比对本地已完成种子，命中即注入 9091/9092 两个 transmission 一起做种。运行通知只报搜索/命中/成功/失败次数与各站点在各下载器的成功数量。",
+    "version": "1.1.1",
+    "level": 2,
+    "author": "zhaoliang",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png",
+    "v2": true,
+    "v3": true,
+    "labels": [
+      "站点",
+      "辅种"
+    ],
+    "history": {
+      "v1.1.0": "首个版本：站点搜索 + 文件清单指纹比对 + 双下载器注入",
+      "v1.1.1": "通知精简：去掉跳过统计与逐条种子明细，改为只报搜索/命中/成功/失败次数 + 各站点在各下载器的成功数量"
+    }
+  },
+  "PtAllSignIn": {
+    "name": "PT全站签到",
+    "description": "遍历 MoviePilot 已添加的全部 PT 站点自动签到，并对全站做登录态校验与展示：复用 Cookie/账号登录，记录签到成功/已签/失败原因，同时显示每个站点是已登录还是登录失效。",
+    "version": "1.1.0",
+    "level": 2,
+    "author": "zhaoliang",
+    "icon": "signin.png",
+    "v2": false,
+    "v3": true,
+    "labels": [
+      "站点",
+      "签到"
+    ],
+    "history": {
+      "v1.0.0": "复刻签到插件：全站签到 + 失败原因记录 + 跨插件历史失败汇总",
+      "v1.1.0": "全站登录态校验与登录状态表；修复 NexusPHP 验证码图 HTML 实体导致的 404；修复 Playwright clicked 未定义崩溃；未配置 Browserless Token 时优先本机浏览器；Turnstile/2FA 站点给出明确结论"
+    }
+  }
+}

@@ -1,0 +1,1013 @@
+import hashlib
+import re
+import random
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from threading import Event
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from bencode import bdecode, bencode
+
+from app.application.downloader import DownloaderHelper
+from app.db.site_oper import SiteOper
+from app.log import logger
+from app.plugins import _PluginBase
+from app.schemas import NotificationType
+
+try:
+    from app.modules.indexer import IndexerModule
+    from app.sdk.network import SitesHelper
+except Exception:
+    IndexerModule = None
+
+_DRY_RUN = False  # 试运行开关
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+
+
+def _dl_services(name_filters=None):
+    """
+    兼容 MoviePilot V3 的下载器服务读取：get_services 可能返回 dict（名字->服务）或列表。
+    """
+    try:
+        if name_filters:
+            raw = DownloaderHelper().get_services(name_filters=name_filters)
+        else:
+            raw = DownloaderHelper().get_services()
+    except Exception as err:
+        logger.error(f"站点保种组：读取下载器失败 {err}")
+        return []
+    items = []
+    if isinstance(raw, dict):
+        for key, svc in raw.items():
+            items.append((getattr(svc, "name", None) or key, svc))
+    else:
+        for svc in raw or []:
+            items.append((getattr(svc, "name", None) or str(svc), svc))
+    return items
+
+
+def _sig_from_files(files: List[Tuple[str, int]]) -> str:
+    lines = []
+    for raw_path, size in files:
+        p = str(raw_path).replace("\\", "/").lstrip("/")
+        lines.append(f"{p}\t{int(size)}")
+    lines.sort()
+    return hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _size_sig_from_files(files: List[Tuple[str, int]]) -> str:
+    """忽略相对路径，只比对排序后的文件大小清单；跨站种子目录/文件名不同但内容一致时兜底。"""
+    sizes = sorted(int(size) for _, size in files)
+    return hashlib.sha1("\n".join(str(s) for s in sizes).encode("utf-8")).hexdigest()
+
+
+def _meta_from_bytes(data: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        torrent = bdecode(data)
+        info = torrent["info"]
+        files: List[Tuple[str, int]] = []
+        if "files" in info:
+            for f in info["files"]:
+                segs = f["path"]
+                if isinstance(segs, list):
+                    rel = "/".join(
+                        s.decode("utf-8", "ignore") if isinstance(s, bytes) else str(s)
+                        for s in segs
+                    )
+                else:
+                    rel = str(segs)
+                files.append((rel, int(f["length"])))
+        else:
+            name = info["name"]
+            name = name.decode("utf-8", "ignore") if isinstance(name, bytes) else str(name)
+            files.append((name, int(info["length"])))
+        return {
+            "info_hash": hashlib.sha1(bencode(info)).hexdigest(),
+            "files": files,
+            "total_size": sum(s for _, s in files),
+            "signature": _sig_from_files(files),
+            "size_signature": _size_sig_from_files(files),
+        }
+    except Exception as err:
+        logger.debug(f"站点保种组：解析种子失败 {err}")
+        return None
+
+
+class PtSeedGroup(_PluginBase):
+    plugin_name = "站点保种组"
+    plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
+    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
+    plugin_version = "1.1.1"
+    plugin_author = "zhaoliang"
+    author_url = ""
+    plugin_config_prefix = "ptseedgroup_"
+    plugin_order = 22
+    auth_level = 2
+
+    _scheduler: Optional[BackgroundScheduler] = None
+    _enabled = False
+    _enable_seed = True
+    _notify = True
+    _onlyonce = False
+    _sites: List[int] = []
+    _api_key = ""
+    _downloaders: List[str] = []
+    _cron: Optional[str] = None
+    _hourly_limit = 0
+    _tag = "cross-seed"
+    _extra_tags = ""
+    _inherit_tags = True
+    _retry_first = True
+    _skip_check = True
+    _fail_fallback = True
+    _max_search = 60
+    _running = False
+    _last_result = ""
+    _stop_event: Optional[Event] = None
+
+    # ------------------------------------------------------------ 生命周期
+    def init_plugin(self, config: Optional[dict] = None) -> None:
+        self.stop_service()
+        if config:
+            self._enabled = bool(config.get("enabled"))
+            self._enable_seed = bool(config.get("enable_seed"))
+            self._notify = bool(config.get("notify"))
+            self._onlyonce = bool(config.get("onlyonce"))
+            self._sites = [int(s) for s in (config.get("sites") or [])]
+            self._api_key = (config.get("api_key") or "").strip()
+            self._downloaders = list(config.get("downloaders") or [])
+            self._cron = config.get("cron")
+            self._tag = (config.get("tag") or "cross-seed").strip()
+            self._extra_tags = config.get("extra_tags") or ""
+            self._inherit_tags = bool(config.get("inherit_tags"))
+            self._retry_first = bool(config.get("retry_first"))
+            self._skip_check = bool(config.get("skip_check"))
+            self._fail_fallback = bool(config.get("fail_fallback"))
+            try:
+                self._hourly_limit = int(config.get("hourly_limit") or 0)
+            except Exception:
+                self._hourly_limit = 0
+            try:
+                self._max_search = int(config.get("max_search") or 60)
+            except Exception:
+                self._max_search = 60
+        self._stop_event = Event()
+
+        if not self._enabled or not self._enable_seed:
+            return
+        if self._onlyonce:
+            self._scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+            self._scheduler.add_job(self.__run_job, "date",
+                                    run_date=datetime.now() + timedelta(seconds=3))
+            self._scheduler.start()
+            self._onlyonce = False
+            self.update_config(self.__config())
+            return
+        if self._cron:
+            try:
+                self._scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+                self._scheduler.add_job(self.__run_job, CronTrigger.from_crontab(self._cron))
+                self._scheduler.start()
+                logger.info(f"站点保种组：已按 {self._cron} 定时运行")
+            except Exception as err:
+                logger.error(f"站点保种组：定时任务启动失败 {err}")
+
+    def get_state(self) -> bool:
+        return bool(self._enabled and self._enable_seed)
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        return [{
+            "cmd": "/ptseedgroup",
+            "event": "PtSeedGroupRun",
+            "desc": "立即执行一次站点保种",
+            "category": "站点保种组",
+            "data": {},
+        }]
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        return [{
+            "path": "/run",
+            "endpoint": self.__api_run,
+            "methods": ["GET"],
+            "summary": "立即执行一次",
+            "description": "手动触发一轮保种扫描",
+        }, {
+            "path": "/diag",
+            "endpoint": self.__api_diag,
+            "methods": ["GET"],
+            "summary": "只读诊断：统计搜索/下载/指纹各环节",
+            "description": "不注入种子，仅复现匹配链路并返回跳过原因计数",
+        }]
+
+    def __api_run(self) -> Dict[str, Any]:
+        self.__run_job()
+        return {"success": True, "message": self._last_result or "已触发"}
+
+    def __api_diag(self) -> Dict[str, Any]:
+        try:
+            return self.__diag()
+        except Exception as err:
+            import traceback
+            return {"success": False, "error": str(err), "trace": traceback.format_exc()}
+
+    def __diag(self) -> Dict[str, Any]:
+        """只读诊断：复现 搜索→大小→下载→解析→hash→指纹 全链路，不注入。"""
+        import requests as _rq
+        report: Dict[str, Any] = {
+            "success": True,
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "config": {
+                "sites": self._sites,
+                "downloaders": self._downloaders,
+                "max_search": self._max_search,
+                "skip_check": self._skip_check,
+            },
+        }
+        by_sig, by_size, by_hash, samples = self.__local_index()
+        report["local"] = {"sig": len(by_sig), "size_sig": len(by_size),
+                          "hash": len(by_hash), "samples": len(samples)}
+        sites = self.__build_sites()
+        report["built_sites"] = [
+            {"id": s.get("id"), "name": s.get("name"),
+             "cookie": bool(s.get("cookie")), "apikey": bool(s.get("apikey")),
+             "ua": bool(s.get("ua")), "proxy": s.get("proxy")}
+            for s in sites
+        ]
+        picks = self.__pick_samples(samples, 3, persist=False)
+        report["picks"] = [
+            {"dl": s.get("downloader"), "hash": str(s.get("hash"))[:12],
+             "size": int(s.get("size") or 0), "files": s.get("file_count"),
+             "kw": self.__keyword_of(s.get("title")),
+             "title": s.get("title", "")[:120]}
+            for s in picks
+        ]
+        if IndexerModule is None:
+            report["fatal"] = "IndexerModule 不可用"
+            return report
+        ix = IndexerModule()
+        site_reports = []
+        for site in sites:
+            name = site.get("name")
+            sr: Dict[str, Any] = {"site": name, "keywords": [], "counters": {}, "details": []}
+            c = {"search": 0, "results": 0, "no_enclosure": 0, "size_skip": 0,
+                 "fetch_fail": 0, "parse_fail": 0, "hash_exists": 0,
+                 "sig_miss": 0, "hit": 0}
+            for sample in picks:
+                kw = self.__keyword_of(sample.get("title"))
+                if not kw:
+                    continue
+                sr["keywords"].append(kw)
+                try:
+                    results = ix.search_torrents(site=site, keyword=kw) or []
+                except Exception as err:
+                    sr.setdefault("search_error", []).append(f"{kw}: {err!r}")
+                    continue
+                c["search"] += 1
+                for tor in results:
+                    c["results"] += 1
+                    if len(sr["details"]) < 15 and c["results"] <= 15:
+                        try:
+                            attrs = list(getattr(tor, "__dict__", {}).keys())[:25]
+                        except Exception:
+                            attrs = []
+                        sr["details"].append({
+                            "stage": "result",
+                            "type": type(tor).__name__,
+                            "title": str(getattr(tor, "title", None))[:90],
+                            "size": getattr(tor, "size", None),
+                            "enclosure": str(getattr(tor, "enclosure", None))[:140],
+                            "attrs": attrs,
+                        })
+                    enc = getattr(tor, "enclosure", None)
+                    if not enc:
+                        c["no_enclosure"] += 1
+                        continue
+                    size = float(getattr(tor, "size", 0) or 0)
+                    base = float(sample.get("size") or 0)
+                    if size and base and abs(size - base) / max(base, 1) > 0.02:
+                        c["size_skip"] += 1
+                        if len(sr["details"]) < 30:
+                            sr["details"].append({
+                                "stage": "size_skip",
+                                "title": str(getattr(tor, "title", None))[:90],
+                                "remote_size": int(size), "local_size": int(base),
+                                "diff_pct": round(abs(size - base) / max(base, 1) * 100, 1),
+                            })
+                        continue
+                    status, clen, head, err, data, via = None, 0, b"", None, None, None
+                    # 优先官方下载链（换票描述符/代理/确认页）
+                    try:
+                        data = self.__download_candidate(tor, site)
+                        if data:
+                            via = "download_chain"
+                    except Exception as e:
+                        err = repr(e)
+                    if not data:
+                        headers = {"User-Agent": site.get("ua") or DEFAULT_UA}
+                        if site.get("cookie"):
+                            headers["Cookie"] = site["cookie"]
+                        try:
+                            resp = _rq.get(enc, headers=headers, timeout=20, verify=False)
+                            status = resp.status_code
+                            clen = len(resp.content)
+                            head = resp.content[:1]
+                            if status == 200 and head == b"d":
+                                data = resp.content
+                                via = "requests"
+                        except Exception as e:
+                            err = repr(e)
+                    if not data:
+                        c["fetch_fail"] += 1
+                        if len(sr["details"]) < 40:
+                            sr["details"].append({
+                                "stage": "fetch_fail",
+                                "title": str(getattr(tor, "title", None))[:90],
+                                "enc": str(enc)[:160], "status": status,
+                                "clen": clen, "head": head.decode("latin1", "ignore"),
+                                "err": err,
+                            })
+                        continue
+                    if via:
+                        sr["details"].append({"stage": "fetch_ok", "via": via,
+                                             "title": str(getattr(tor, "title", None))[:90],
+                                             "len": len(data)})
+                    meta = _meta_from_bytes(data)
+                    if not meta:
+                        c["parse_fail"] += 1
+                        continue
+                    if meta["info_hash"] in by_hash:
+                        c["hash_exists"] += 1
+                        continue
+                    hit = by_sig.get(meta["signature"])
+                    match_kind = "路径+大小"
+                    if not hit:
+                        hit = by_size.get(meta.get("size_signature"))
+                        match_kind = "仅大小清单"
+                    if not hit:
+                        c["sig_miss"] += 1
+                        if len(sr["details"]) < 50:
+                            sr["details"].append({
+                                "stage": "sig_miss",
+                                "title": str(getattr(tor, "title", None))[:90],
+                                "remote_size": meta["total_size"],
+                                "files": len(meta["files"]),
+                                "sig": meta["signature"][:12],
+                            })
+                        continue
+                    c["hit"] += 1
+                    if match_kind == "仅大小清单":
+                        c["size_sig_hit"] = c.get("size_sig_hit", 0) + 1
+                    sr["details"].append({
+                        "stage": "HIT",
+                        "match": match_kind,
+                        "title": str(getattr(tor, "title", None))[:110],
+                        "downloader": hit.get("downloader"),
+                        "local_title": str(hit.get("title", ""))[:110],
+                    })
+            sr["counters"] = c
+            site_reports.append(sr)
+        report["sites"] = site_reports
+        return report
+
+    def stop_service(self) -> None:
+        try:
+            if self._scheduler:
+                self._scheduler.remove_all_jobs()
+                if self._scheduler.running:
+                    self._scheduler.shutdown()
+                self._scheduler = None
+        except Exception as err:
+            logger.error(f"站点保种组：停止调度失败 {err}")
+        if self._stop_event:
+            self._stop_event.set()
+
+    # ------------------------------------------------------------ 配置页
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        try:
+            site_items = [{"title": s.name, "value": s.id} for s in SiteOper().list_order_by_pri()]
+        except Exception as err:
+            logger.error(f"站点保种组：读取站点失败 {err}")
+            site_items = []
+        try:
+            dl_items = [{"title": nm, "value": nm} for nm, svc in _dl_services() if svc is not None]
+        except Exception as err:
+            logger.error(f"站点保种组：读取下载器失败 {err}")
+            dl_items = []
+
+        def row(*cols):
+            return {"component": "VRow", "content": list(cols)}
+
+        def col(md, *content):
+            return {
+                "component": "VCol",
+                "props": {"cols": 12, "md": md},
+                "content": list(content),
+            }
+
+        def switch(model, label):
+            return {"component": "VSwitch", "props": {"model": model, "label": label}}
+
+        def alert(text, type_="info"):
+            return {
+                "component": "VAlert",
+                "props": {"type": type_, "variant": "tonal", "text": text},
+            }
+
+        def section(title):
+            return {
+                "component": "VAlert",
+                "props": {"type": "info", "variant": "tonal", "title": title},
+            }
+
+        form = [
+            {
+                "component": "VForm",
+                "content": [
+                    row(
+                        col(12, switch("enabled", "启用插件（总开关）")),
+                        col(12, switch("enable_seed", "启用辅种（功能一）")),
+                        col(12, switch("notify", "任务结果通知")),
+                        col(12, switch("onlyonce", "立即运行一次")),
+                    ),
+                    alert("本插件只做辅种：把 MP 站点管理里的站，和本地已有的种子按文件清单指纹比对，"
+                          "命中的拉回指定下载器一起做种。总开关关闭后整条链路不跑。"),
+                    section("① 站点（取自 MP 站点管理）"),
+                    row(
+                        col(12, {
+                            "component": "VSelect",
+                            "props": {
+                                "chips": True, "multiple": True, "model": "sites",
+                                "label": "MP 站点管理里的站点（可多选）",
+                                "items": site_items,
+                            },
+                        }),
+                        col(12, {
+                            "component": "VTextField",
+                            "props": {
+                                "model": "api_key", "type": "password",
+                                "label": "API Key（可选，手填覆盖站点管理里的令牌）",
+                                "placeholder": "留空则用站点管理里保存的 apikey/token",
+                            },
+                        }),
+                    ),
+                    section("② 下载器（取自 MP 设置 → 下载器）"),
+                    row(
+                        col(12, {
+                            "component": "VSelect",
+                            "props": {
+                                "chips": True, "multiple": True, "model": "downloaders",
+                                "label": "辅种目标下载器（可多选）",
+                                "items": dl_items,
+                            },
+                        }),
+                    ),
+                    section("③ 辅种行为"),
+                    row(
+                        col(6, {
+                            "component": "VTextField",
+                            "props": {"model": "cron", "label": "执行周期（cron，5 段）",
+                                      "placeholder": "如 0 3 * * *"},
+                        }),
+                        col(6, {
+                            "component": "VTextField",
+                            "props": {"model": "hourly_limit", "label": "每小时上限（0 = 不限）",
+                                      "placeholder": "0"},
+                        }),
+                    ),
+                    row(
+                        col(6, {
+                            "component": "VTextField",
+                            "props": {"model": "tag", "label": "辅种标签", "placeholder": "cross-seed"},
+                        }),
+                        col(6, {
+                            "component": "VTextField",
+                            "props": {"model": "extra_tags", "label": "额外标签（逗号分隔）",
+                                      "placeholder": "可选"},
+                        }),
+                    ),
+                    row(
+                        col(6, switch("inherit_tags", "继承原种子标签")),
+                        col(6, switch("retry_first", "失败下轮先重试")),
+                    ),
+                    row(
+                        col(6, switch("skip_check", "辅种：跳过校验")),
+                        col(6, switch("fail_fallback", "校验失败降级为跳过校验重试")),
+                    ),
+                    row(
+                        col(6, {
+                            "component": "VTextField",
+                            "props": {"model": "max_search", "label": "每轮最多搜索次数",
+                                      "placeholder": "60"},
+                        }),
+                        col(6, alert("匹配只认文件清单（相对路径+字节数）完全一致，不做模糊匹配；"
+                                     "注入后默认暂停，不会先跑流量。")),
+                    ),
+                ],
+            }
+        ]
+        return form, {
+            "enabled": self._enabled,
+            "enable_seed": self._enable_seed,
+            "notify": self._notify,
+            "onlyonce": False,
+            "sites": self._sites,
+            "api_key": self._api_key,
+            "downloaders": self._downloaders,
+            "cron": self._cron,
+            "hourly_limit": self._hourly_limit,
+            "tag": self._tag,
+            "extra_tags": self._extra_tags,
+            "inherit_tags": self._inherit_tags,
+            "retry_first": self._retry_first,
+            "skip_check": self._skip_check,
+            "fail_fallback": self._fail_fallback,
+            "max_search": self._max_search,
+        }
+
+    def get_page(self) -> List[dict]:
+        history = self.get_data("history") or []
+        if not history:
+            return [{"component": "VAlert", "props": {"type": "info", "text": "暂无运行记录"}}]
+        content = []
+        for item in list(reversed(history))[:10]:
+            content.append({
+                "component": "VAlert",
+                "props": {
+                    "type": item.get("type") or "info",
+                    "variant": "tonal",
+                    "title": item.get("time"),
+                    "text": item.get("text"),
+                },
+            })
+        return [{"component": "div", "content": content}]
+
+    # ------------------------------------------------------------ 内部
+    def __config(self) -> Dict[str, Any]:
+        return {
+            "enabled": self._enabled,
+            "enable_seed": self._enable_seed,
+            "notify": self._notify,
+            "onlyonce": False,
+            "sites": self._sites,
+            "api_key": self._api_key,
+            "downloaders": self._downloaders,
+            "cron": self._cron,
+            "hourly_limit": self._hourly_limit,
+            "tag": self._tag,
+            "extra_tags": self._extra_tags,
+            "inherit_tags": self._inherit_tags,
+            "retry_first": self._retry_first,
+            "skip_check": self._skip_check,
+            "fail_fallback": self._fail_fallback,
+            "max_search": self._max_search,
+        }
+
+    def __record(self, level: str, text: str) -> None:
+        history = self.get_data("history") or []
+        history.append({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "type": level, "text": text})
+        self.save_data("history", history[-50:])
+        self._last_result = text
+
+    def __run_job(self) -> None:
+        if self._running:
+            logger.warn("站点保种组：上一轮未结束，跳过")
+            return
+        self._running = True
+        try:
+            self.__run()
+        except Exception as err:
+            logger.error(f"站点保种组：运行异常 {err}")
+            self.__record("error", f"运行异常：{err}")
+        finally:
+            self._running = False
+
+    @staticmethod
+    def __site_dict(site) -> Dict[str, Any]:
+        if isinstance(site, dict):
+            return site
+        try:
+            return site.model_dump()
+        except Exception:
+            return dict(getattr(site, "__dict__", {}))
+
+    def __build_sites(self) -> List[Dict[str, Any]]:
+        rows = {}
+        try:
+            for row in SiteOper().list_order_by_pri():
+                rows[int(row.id)] = row
+        except Exception as err:
+            logger.error(f"站点保种组：读取站点表失败 {err}")
+        indexers = []
+        try:
+            indexers = SitesHelper().get_indexers() or []
+        except Exception as err:
+            logger.error(f"站点保种组：读取站点索引配置失败 {err}")
+        by_id = {}
+        for ix in indexers:
+            try:
+                by_id[int(ix.get("id"))] = ix
+            except Exception:
+                continue
+        sites = []
+        for sid in self._sites:
+            try:
+                key = int(sid)
+            except Exception:
+                continue
+            ix = by_id.get(key)
+            if not ix:
+                logger.warning(f"站点保种组：站点 {key} 无索引配置，跳过")
+                continue
+            data = dict(ix)
+            row = rows.get(key)
+            if row is not None:
+                if getattr(row, "cookie", None):
+                    data["cookie"] = row.cookie
+                if getattr(row, "apikey", None):
+                    data["apikey"] = row.apikey
+                if getattr(row, "ua", None):
+                    data["ua"] = row.ua
+                data["proxy"] = getattr(row, "proxy", data.get("proxy"))
+            if self._api_key:
+                data["apikey"] = self._api_key
+            sites.append(data)
+        return sites
+
+    def __hour_bucket(self) -> str:
+        return datetime.now().strftime("%Y%m%d%H")
+
+    def __hour_count(self) -> int:
+        data = self.get_data("hourly") or {}
+        return int(data.get(self.__hour_bucket()) or 0)
+
+    def __hour_incr(self, n: int = 1) -> None:
+        data = self.get_data("hourly") or {}
+        key = self.__hour_bucket()
+        # 只保留最近 24 个桶
+        if len(data) > 24:
+            keep = sorted(data.keys())[-24:]
+            data = {k: data[k] for k in keep}
+        data[key] = int(data.get(key) or 0) + n
+        self.save_data("hourly", data)
+
+    def __tags_for(self, origin_tags: Optional[str]) -> List[str]:
+        tags: List[str] = []
+        if self._tag:
+            tags.append(self._tag)
+        for t in (self._extra_tags or "").split(","):
+            t = t.strip()
+            if t and t not in tags:
+                tags.append(t)
+        if self._inherit_tags and origin_tags:
+            for t in str(origin_tags).replace(",", " ").split():
+                if t not in tags:
+                    tags.append(t)
+        return tags
+
+    def __local_index(self):
+        by_sig: Dict[str, dict] = {}
+        by_size: Dict[str, dict] = {}
+        by_hash: Dict[str, str] = {}
+        samples: List[dict] = []
+        seen_samples = set()
+        for svc_name, svc in _dl_services(self._downloaders or None):
+            client = getattr(svc, "instance", None)
+            if not client:
+                continue
+            try:
+                torrents = client.get_completed_torrents()
+            except Exception as err:
+                logger.error(f"站点保种组：{svc_name} 读取种子失败 {err}")
+                continue
+            torrents = torrents or []
+            logger.info(f"站点保种组：{svc_name} 已完成种子 {len(torrents)} 个")
+            for tor in torrents:
+                h = getattr(tor, "hashString", None) or getattr(tor, "hash", None)
+                if not h:
+                    continue
+                by_hash[h] = svc_name
+                # 同一 hash 可能同时存在于 9091/9092，样本只保留一份，避免重复搜索
+                if h in seen_samples:
+                    continue
+                seen_samples.add(h)
+                title = str(getattr(tor, "name", "") or "")
+                save_path = str(getattr(tor, "download_dir", "") or "")
+                size = float(getattr(tor, "total_size", 0) or getattr(tor, "size_when_done", 0) or 0)
+                labels = getattr(tor, "labels", []) or []
+                try:
+                    files = client.get_files(h) or []
+                except Exception as err:
+                    logger.debug(f"站点保种组：{svc_name} 读取种子文件失败 {err}")
+                    files = []
+                pairs = []
+                for f in files:
+                    p = getattr(f, "name", None) or getattr(f, "path", None)
+                    s = getattr(f, "size", None)
+                    if p is None or s is None:
+                        continue
+                    pairs.append((str(p), int(s)))
+                item = {"downloader": svc_name, "hash": h, "title": title,
+                        "size": size, "save_path": save_path,
+                        "tags": ",".join(str(x) for x in labels),
+                        "file_count": len(pairs)}
+                samples.append(item)
+                if not pairs:
+                    continue
+                by_sig.setdefault(_sig_from_files(pairs), item)
+                by_size.setdefault(_size_sig_from_files(pairs), item)
+        return by_sig, by_size, by_hash, samples
+
+    def __pick_samples(self, samples: List[dict], limit: int, persist: bool = True) -> List[dict]:
+        history = self.get_data("searched") or {}
+        now = time.time()
+        fresh = [s for s in samples
+                 if s.get("title") and now - float(history.get(s["hash"]) or 0) > 7 * 24 * 3600]
+        # 单文件种子（电影/单集）在各站同压制版本多、文件清单容易完全一致；
+        # 多文件合集（整季 Pack）跨站文件结构差异大，优先给单文件样本名额。
+        single = [s for s in fresh if int(s.get("file_count") or 0) <= 1]
+        multi = [s for s in fresh if int(s.get("file_count") or 0) > 1]
+        random.shuffle(single)
+        random.shuffle(multi)
+        n_single = min(len(single), max(1, int(limit * 0.7)))
+        picked = single[:n_single]
+        picked += multi[:limit - len(picked)]
+        if len(picked) < limit:
+            picked += single[n_single:n_single + (limit - len(picked))]
+        random.shuffle(picked)
+        picked = picked[:limit]
+        if persist:
+            for s in picked:
+                history[s["hash"]] = now
+            if len(history) > 50000:
+                history = dict(sorted(history.items(), key=lambda kv: kv[1])[-50000:])
+            self.save_data("searched", history)
+        return picked
+
+    def __fetch_torrent(self, url: str, site: dict, referer: Optional[str] = None) -> Optional[bytes]:
+        headers = {"User-Agent": site.get("ua") or DEFAULT_UA}
+        cookie = site.get("cookie")
+        if cookie:
+            headers["Cookie"] = cookie
+        if referer:
+            headers["Referer"] = referer
+        proxies = None
+        if site.get("proxy"):
+            try:
+                from app.application.configuration import get_chain_runtime_config_snapshot
+                proxies = getattr(get_chain_runtime_config_snapshot(), "proxy", None)
+            except Exception:
+                proxies = None
+        try:
+            res = requests.get(url, headers=headers, timeout=30, verify=False, proxies=proxies)
+            if res.status_code == 200 and res.content[:1] == b"d":
+                return res.content
+            logger.debug(f"站点保种组：直链下载失败 {url[:120]} status={res.status_code} "
+                         f"len={len(res.content)} head={res.content[:1]!r}")
+        except Exception as err:
+            logger.debug(f"站点保种组：下载种子异常 {url[:120]} -> {err}")
+        return None
+
+    def __download_candidate(self, tor, site: dict) -> Optional[bytes]:
+        """
+        下载搜索候选的 .torrent：
+        1) 优先走 MP 官方下载链，支持可乐PT 等站点的 base64 换票描述符、
+           站点代理、首次下载确认页、临时签名链接；
+        2) 失败再回退到带 cookie/代理/Referer 的普通 requests 直链。
+        """
+        enclosure = getattr(tor, "enclosure", None)
+        if not enclosure:
+            return None
+        # 1) 官方下载链（TorrentInfo 已带 site_cookie/site_ua/site_proxy）
+        try:
+            from app.chain.download import DownloadChain
+            chain = DownloadChain()
+            result = chain._get_torrent_content(tor, retry=False)
+            if result:
+                content = result[0]
+                if isinstance(content, bytes) and content[:1] == b"d":
+                    return content
+                if isinstance(content, str) and content.startswith("magnet:"):
+                    logger.debug("站点保种组：候选仅为磁力链，跳过")
+        except Exception as err:
+            logger.debug(f"站点保种组：官方下载链异常，回退直链：{err}")
+        # 2) 普通直链回退（描述符字符串不能直接 requests）
+        if str(enclosure).startswith(("http://", "https://")):
+            return self.__fetch_torrent(
+                enclosure, site, referer=getattr(tor, "page_url", None))
+        return None
+
+    @staticmethod
+    @staticmethod
+    def __keyword_of(title: str) -> str:
+        raw = title or ""
+        for ch in ("_", ".", "[", "]", "【", "】", "(", ")", "（", "）"):
+            raw = raw.replace(ch, " ")
+        raw = " ".join(raw.split())
+        cn = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9\uff1a\u00b7\u3001\s]*", raw)
+        if cn:
+            best = max((c.strip() for c in cn), key=len)
+            if len(best) >= 2:
+                return best[:30]
+        stop = {"2160p", "1080p", "720p", "480p", "4k", "8k", "web", "webdl", "web-dl", "bluray",
+                "blu-ray", "remux", "hdtv", "h265", "h264", "hevc", "avc", "x265", "x264", "aac",
+                "dts", "truehd", "atmos", "10bit", "hdr", "dv", "sdr", "proper", "repack", "internal",
+                "complete", "mkv", "mp4", "chs", "cht", "edition"}
+        keep = [t for t in raw.split()
+                if t.lower() not in stop
+                and not re.fullmatch(r"(19|20)\d{2}", t)
+                and not re.fullmatch(r"[sS]\d{1,2}([eE]\d{1,3})?", t)]
+        return " ".join(keep[:6])[:60]
+
+    def __inject(self, hit: dict, data: bytes, origin_tags: Optional[str]) -> bool:
+        if _DRY_RUN:
+            logger.info(f"站点保种组：试运行命中 {hit.get('title')} @ {hit.get('downloader')}")
+            return True
+        try:
+            services = _dl_services([hit["downloader"]])
+            if not services:
+                return False
+            client = getattr(services[0][1], "instance", None)
+            if not client:
+                return False
+            tags = self.__tags_for(origin_tags)
+            save_path = hit.get("save_path") or None
+            tor = client.add_torrent(content=data, download_dir=save_path,
+                                     is_paused=True, labels=tags or None)
+            if not tor:
+                return False
+            info_hash = getattr(tor, "hashString", None) or hit.get("hash")
+            if not info_hash:
+                return True
+            if tags:
+                try:
+                    client.set_torrent_tag(ids=[info_hash], tags=tags)
+                except Exception as err:
+                    logger.debug(f"站点保种组：打标签失败 {err}")
+            if not self._skip_check:
+                try:
+                    client.recheck_torrents([info_hash])
+                except Exception as err:
+                    logger.debug(f"站点保种组：触发校验失败 {err}")
+            try:
+                client.start_torrents([info_hash])
+            except Exception:
+                pass
+            return True
+        except Exception as err:
+            logger.error(f"站点保种组：注入失败 {err}")
+            return False
+
+    def __run(self) -> None:
+        if not self._sites:
+            logger.warn("站点保种组：未选择站点")
+            return
+        if not self._downloaders:
+            logger.warn("站点保种组：未选择下载器")
+            return
+        if IndexerModule is None:
+            self.__record("error", "站点搜索模块不可用")
+            return
+        try:
+            indexer = IndexerModule()
+        except Exception as err:
+            self.__record("error", f"初始化站点搜索失败：{err}")
+            return
+
+        by_sig, by_size, by_hash, samples = self.__local_index()
+        logger.info(f"站点保种组：本地指纹 {len(by_sig)}，种子 {len(by_hash)}")
+        if not by_sig:
+            self.__record("warning", "本地索引为空，检查下载器与文件清单权限")
+            return
+
+        sites = self.__build_sites()
+        if not sites:
+            self.__record("warning", "所选站点不在站点管理里")
+            return
+
+
+        picks = self.__pick_samples(samples, self._max_search)
+        retry = self.get_data("retry") or []
+        if self._retry_first and retry:
+            picks = retry + picks
+            self.save_data("retry", [])
+        if not picks:
+            logger.info("站点保种组：本轮无需搜索")
+            return
+
+        matched, injected, failed, searched = [], [], [], 0
+        by_site_dl = {}
+        stats = {"results": 0, "no_enclosure": 0, "size_skip": 0, "download_fail": 0,
+                 "parse_fail": 0, "hash_exists": 0, "sig_miss": 0, "hit": 0,
+                 "size_sig_hit": 0, "inject_fail": 0}
+        for site in sites:
+            name = site.get("name")
+            site_stats = {"results": 0, "size_skip": 0, "download_fail": 0,
+                          "parse_fail": 0, "hash_exists": 0, "sig_miss": 0,
+                          "hit": 0, "size_sig_hit": 0}
+            for sample in picks:
+                if self._stop_event and self._stop_event.is_set():
+                    break
+                if self._hourly_limit and self.__hour_count() >= self._hourly_limit:
+                    logger.info("站点保种组：达到每小时上限，停止")
+                    break
+                keyword = sample.get("keyword") or self.__keyword_of(sample.get("title"))
+                if not keyword:
+                    continue
+                try:
+                    results = indexer.search_torrents(site=site, keyword=keyword) or []
+                except Exception as err:
+                    logger.warn(f"站点保种组：{name} 搜索「{keyword}」失败 {err}")
+                    continue
+                searched += 1
+                time.sleep(random.uniform(1.2, 2.5))
+                for tor in results:
+                    stats["results"] += 1
+                    site_stats["results"] += 1
+                    enclosure = getattr(tor, "enclosure", None)
+                    if not enclosure:
+                        stats["no_enclosure"] += 1
+                        continue
+                    size = float(getattr(tor, "size", 0) or 0)
+                    base = float(sample.get("size") or 0)
+                    if size and base and abs(size - base) / max(base, 1) > 0.02:
+                        stats["size_skip"] += 1
+                        site_stats["size_skip"] += 1
+                        continue
+                    data = self.__download_candidate(tor, site)
+                    if not data:
+                        stats["download_fail"] += 1
+                        site_stats["download_fail"] += 1
+                        continue
+                    meta = _meta_from_bytes(data)
+                    if not meta:
+                        stats["parse_fail"] += 1
+                        site_stats["parse_fail"] += 1
+                        continue
+                    if meta["info_hash"] in by_hash:
+                        stats["hash_exists"] += 1
+                        site_stats["hash_exists"] += 1
+                        continue
+                    hit = by_sig.get(meta["signature"])
+                    match_kind = "路径+大小"
+                    if not hit:
+                        # 兜底：跨站种子内目录/文件名不同，但文件大小清单完全一致
+                        hit = by_size.get(meta.get("size_signature"))
+                        match_kind = "仅大小清单"
+                    if not hit:
+                        stats["sig_miss"] += 1
+                        site_stats["sig_miss"] += 1
+                        continue
+                    stats["hit"] += 1
+                    site_stats["hit"] += 1
+                    if match_kind == "仅大小清单":
+                        stats["size_sig_hit"] += 1
+                        site_stats["size_sig_hit"] += 1
+                    desc = (f"[{name}] {getattr(tor, 'title', '') or keyword} → "
+                             f"{hit['downloader']}（{match_kind}）")
+                    matched.append(desc)
+                    if self.__inject(hit, data, sample.get("tags")):
+                        injected.append(desc)
+                        per_dl = by_site_dl.setdefault(name, {})
+                        per_dl[hit["downloader"]] = per_dl.get(hit["downloader"], 0) + 1
+                        self.__hour_incr()
+                        logger.info(f"站点保种组：已辅种 {desc}")
+                    else:
+                        stats["inject_fail"] += 1
+                        failed.append({"site": name, "keyword": keyword,
+                                       "title": getattr(tor, "title", "") or keyword,
+                                       "size": size, "downloader": hit["downloader"]})
+                        logger.warn(f"站点保种组：辅种失败 {desc}")
+            logger.info(f"站点保种组：[{name}] 候选 {site_stats['results']}，"
+                        f"大小不符 {site_stats['size_skip']}，下载失败 {site_stats['download_fail']}，"
+                        f"解析失败 {site_stats['parse_fail']}，已存在 {site_stats['hash_exists']}，"
+                        f"指纹不符 {site_stats['sig_miss']}，命中 {site_stats['hit']}"
+                        f"（大小兜底 {site_stats['size_sig_hit']}）")
+
+        if failed and self._retry_first:
+            self.save_data("retry", (self.get_data("retry") or []) + failed[:200])
+
+        # 通知只报结论：搜索/命中/成功/失败的次数，加上「哪个站点在哪个下载器成功多少个」
+        summary = (f"搜索 {searched} 次，命中 {len(matched)}，"
+                   f"成功 {len(injected)}，失败 {len(failed)}")
+        detail_lines = []
+        for site_name, per_dl in by_site_dl.items():
+            parts = "、".join(f"{downloader} {count} 个"
+                             for downloader, count in per_dl.items() if count)
+            if parts:
+                detail_lines.append(f"{site_name}：{parts}")
+        detail = "\n".join(detail_lines) or "无命中"
+        text = f"{summary}\n{detail}"
+        self.__record("success" if injected else "info", text)
+        if self._notify:
+            self.post_message(mtype=NotificationType.Plugin,
+                              title="站点保种组", text=text)
