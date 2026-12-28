@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import re
 import random
 import time
@@ -23,6 +24,35 @@ try:
     from app.sdk.network import SitesHelper
 except Exception:
     IndexerModule = None
+
+def _save_path_of(tor: Any) -> str:
+    """兼容不同下载器的保存路径字段：TR 用 download_dir，qB 用 save_path。"""
+    for attr in ("download_dir", "save_path", "savePath", "downloadDir"):
+        try:
+            val = getattr(tor, attr, None)
+        except Exception:
+            val = None
+        if val:
+            return str(val)
+    if isinstance(tor, dict):
+        for key in ("download_dir", "save_path", "downloadDir", "savePath"):
+            val = tor.get(key)
+            if val:
+                return str(val)
+    return ""
+
+
+def _added_hash(tor: Any) -> Optional[str]:
+    """兼容两类 add_torrent 返回值：TR 返回 Torrent，qB 返回 (bool, [hash])。"""
+    if isinstance(tor, tuple):
+        ids = tor[1] if len(tor) > 1 else None
+        if isinstance(ids, str):
+            return ids or None
+        if isinstance(ids, (list, tuple)) and ids:
+            return str(ids[0])
+        return None
+    return getattr(tor, "hashString", None) or getattr(tor, "hash", None) or None
+
 
 _DRY_RUN = False  # 试运行开关
 
@@ -105,7 +135,7 @@ class PtSeedGroup(_PluginBase):
     plugin_name = "站点保种组"
     plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.4"
     plugin_author = "zhaoliang"
     author_url = ""
     plugin_config_prefix = "ptseedgroup_"
@@ -120,6 +150,7 @@ class PtSeedGroup(_PluginBase):
     _sites: List[int] = []
     _api_key = ""
     _downloaders: List[str] = []
+    _read_downloaders: List[str] = []
     _cron: Optional[str] = None
     _hourly_limit = 0
     _tag = "cross-seed"
@@ -144,6 +175,7 @@ class PtSeedGroup(_PluginBase):
             self._sites = [int(s) for s in (config.get("sites") or [])]
             self._api_key = (config.get("api_key") or "").strip()
             self._downloaders = list(config.get("downloaders") or [])
+            self._read_downloaders = list(config.get("read_downloaders") or [])
             self._cron = config.get("cron")
             self._tag = (config.get("tag") or "cross-seed").strip()
             self._extra_tags = config.get("extra_tags") or ""
@@ -469,6 +501,19 @@ class PtSeedGroup(_PluginBase):
                                 "items": dl_items,
                             },
                         }),
+                        col(12, {
+                            "component": "VSelect",
+                            "props": {
+                                "chips": True, "multiple": True, "clearable": True,
+                                "model": "read_downloaders",
+                                "label": "读取下载器（建本地索引用，可多选；留空 = 同上）",
+                                "items": dl_items,
+                            },
+                        }),
+                        col(12, alert("读取下载器决定「拿哪些下载器里已完成的种子当本地素材」，"
+                                      "辅种目标下载器决定「新种子注入到哪」。两者可以不同，"
+                                      "例如读取 9092 的种子、注入 9091 一起做种；读取列表留空时"
+                                      "等同于只读辅种目标下载器（默认行为）。")),
                     ),
                     section("③ 辅种行为"),
                     row(
@@ -522,6 +567,7 @@ class PtSeedGroup(_PluginBase):
             "sites": self._sites,
             "api_key": self._api_key,
             "downloaders": self._downloaders,
+            "read_downloaders": self._read_downloaders,
             "cron": self._cron,
             "hourly_limit": self._hourly_limit,
             "tag": self._tag,
@@ -560,6 +606,7 @@ class PtSeedGroup(_PluginBase):
             "sites": self._sites,
             "api_key": self._api_key,
             "downloaders": self._downloaders,
+            "read_downloaders": self._read_downloaders,
             "cron": self._cron,
             "hourly_limit": self._hourly_limit,
             "tag": self._tag,
@@ -680,7 +727,12 @@ class PtSeedGroup(_PluginBase):
         by_hash: Dict[str, str] = {}
         samples: List[dict] = []
         seen_samples = set()
-        for svc_name, svc in _dl_services(self._downloaders or None):
+        read_names = self._read_downloaders or self._downloaders
+        if not read_names:
+            return by_sig, by_size, by_hash, samples
+        if self._read_downloaders and set(self._read_downloaders) != set(self._downloaders):
+            logger.info(f"站点保种组：本地索引读取 {self._read_downloaders}，辅种目标 {self._downloaders}")
+        for svc_name, svc in _dl_services(read_names):
             client = getattr(svc, "instance", None)
             if not client:
                 continue
@@ -701,9 +753,10 @@ class PtSeedGroup(_PluginBase):
                     continue
                 seen_samples.add(h)
                 title = str(getattr(tor, "name", "") or "")
-                save_path = str(getattr(tor, "download_dir", "") or "")
+                save_path = _save_path_of(tor)
                 size = float(getattr(tor, "total_size", 0) or getattr(tor, "size_when_done", 0) or 0)
-                labels = getattr(tor, "labels", []) or []
+                raw_labels = getattr(tor, "labels", None) or getattr(tor, "tags", None) or []
+                labels = raw_labels if isinstance(raw_labels, str) else ",".join(str(x) for x in raw_labels)
                 try:
                     files = client.get_files(h) or []
                 except Exception as err:
@@ -716,9 +769,11 @@ class PtSeedGroup(_PluginBase):
                     if p is None or s is None:
                         continue
                     pairs.append((str(p), int(s)))
-                item = {"downloader": svc_name, "hash": h, "title": title,
+                target = (svc_name if svc_name in self._downloaders
+                          else (self._downloaders[0] if self._downloaders else svc_name))
+                item = {"downloader": target, "source": svc_name, "hash": h, "title": title,
                         "size": size, "save_path": save_path,
-                        "tags": ",".join(str(x) for x in labels),
+                        "tags": labels,
                         "file_count": len(pairs)}
                 samples.append(item)
                 if not pairs:
@@ -835,20 +890,36 @@ class PtSeedGroup(_PluginBase):
         try:
             services = _dl_services([hit["downloader"]])
             if not services:
+                self._last_inject_err = "下载器不存在"
                 return False
             client = getattr(services[0][1], "instance", None)
             if not client:
+                self._last_inject_err = "下载器不可用"
                 return False
             tags = self.__tags_for(origin_tags)
             save_path = hit.get("save_path") or None
-            tor = client.add_torrent(content=data, download_dir=save_path,
-                                     is_paused=True, labels=tags or None)
-            if not tor:
+            logger.info(f"站点保种组：注入 {hit.get('title')} → {hit['downloader']}，保存路径 {save_path or '下载器默认路径'}")
+            # qBittorrent 的 add_torrent 只接受 tag，Transmission 只接受 labels
+            add_kwargs = {"is_paused": True}
+            try:
+                add_params = inspect.signature(client.add_torrent).parameters
+            except (TypeError, ValueError):
+                add_params = {}
+            if "tag" in add_params:
+                add_kwargs["tag"] = tags or None
+            elif "labels" in add_params:
+                add_kwargs["labels"] = tags or None
+            tor = client.add_torrent(content=data, download_dir=save_path, **add_kwargs)
+            if isinstance(tor, tuple) and not tor[0]:
+                self._last_inject_err = "下载器拒绝添加"
                 return False
-            info_hash = getattr(tor, "hashString", None) or hit.get("hash")
+            if not tor:
+                self._last_inject_err = "下载器无返回"
+                return False
+            info_hash = _added_hash(tor) or hit.get("hash")
             if not info_hash:
                 return True
-            if tags:
+            if tags and hasattr(client, "set_torrent_tag"):
                 try:
                     client.set_torrent_tag(ids=[info_hash], tags=tags)
                 except Exception as err:
@@ -864,6 +935,7 @@ class PtSeedGroup(_PluginBase):
                 pass
             return True
         except Exception as err:
+            self._last_inject_err = str(err)[:120]
             logger.error(f"站点保种组：注入失败 {err}")
             return False
 
@@ -906,6 +978,7 @@ class PtSeedGroup(_PluginBase):
 
         matched, injected, failed, searched = [], [], [], 0
         by_site_dl = {}
+        fail_sites = []
         stats = {"results": 0, "no_enclosure": 0, "size_skip": 0, "download_fail": 0,
                  "parse_fail": 0, "hash_exists": 0, "sig_miss": 0, "hit": 0,
                  "size_sig_hit": 0, "inject_fail": 0}
@@ -914,6 +987,7 @@ class PtSeedGroup(_PluginBase):
             site_stats = {"results": 0, "size_skip": 0, "download_fail": 0,
                           "parse_fail": 0, "hash_exists": 0, "sig_miss": 0,
                           "hit": 0, "size_sig_hit": 0}
+            site_searched, site_errors = 0, []
             for sample in picks:
                 if self._stop_event and self._stop_event.is_set():
                     break
@@ -927,8 +1001,10 @@ class PtSeedGroup(_PluginBase):
                     results = indexer.search_torrents(site=site, keyword=keyword) or []
                 except Exception as err:
                     logger.warn(f"站点保种组：{name} 搜索「{keyword}」失败 {err}")
+                    site_errors.append(str(err)[:120])
                     continue
                 searched += 1
+                site_searched += 1
                 time.sleep(random.uniform(1.2, 2.5))
                 for tor in results:
                     stats["results"] += 1
@@ -983,15 +1059,40 @@ class PtSeedGroup(_PluginBase):
                         logger.info(f"站点保种组：已辅种 {desc}")
                     else:
                         stats["inject_fail"] += 1
+                        inj_err = getattr(self, "_last_inject_err", "") or "未知原因"
+                        self._last_inject_err = ""
                         failed.append({"site": name, "keyword": keyword,
                                        "title": getattr(tor, "title", "") or keyword,
-                                       "size": size, "downloader": hit["downloader"]})
+                                       "size": size, "downloader": hit["downloader"],
+                                       "reason": inj_err})
+                        fail_sites.append(f"{name}：注入失败 {inj_err}"
+                                          f"（{hit['downloader']}）")
                         logger.warn(f"站点保种组：辅种失败 {desc}")
             logger.info(f"站点保种组：[{name}] 候选 {site_stats['results']}，"
                         f"大小不符 {site_stats['size_skip']}，下载失败 {site_stats['download_fail']}，"
                         f"解析失败 {site_stats['parse_fail']}，已存在 {site_stats['hash_exists']}，"
                         f"指纹不符 {site_stats['sig_miss']}，命中 {site_stats['hit']}"
                         f"（大小兜底 {site_stats['size_sig_hit']}）")
+            if not site_stats["hit"]:
+                reasons = []
+                if site_errors:
+                    reasons.append(f"搜索异常 {len(site_errors)} 次：{site_errors[0]}")
+                if site_searched and not site_stats["results"]:
+                    reasons.append(f"未搜索到可下载数据（搜索 {site_searched} 次）")
+                if site_stats["results"]:
+                    cats = []
+                    for key, label in (("size_skip", "大小不符"),
+                                       ("sig_miss", "指纹不符"),
+                                       ("download_fail", "下载失败"),
+                                       ("parse_fail", "解析失败"),
+                                       ("hash_exists", "已存在")):
+                        if site_stats[key]:
+                            cats.append(f"{label} {site_stats[key]}")
+                    reasons.append(f"候选 {site_stats['results']}，"
+                                   f"{'、'.join(cats) or '无可下载种子'}")
+                if not reasons:
+                    reasons.append("无可下载种子")
+                fail_sites.append(f"{name}：{'；'.join(reasons)}")
 
         if failed and self._retry_first:
             self.save_data("retry", (self.get_data("retry") or []) + failed[:200])
@@ -1006,7 +1107,13 @@ class PtSeedGroup(_PluginBase):
             if parts:
                 detail_lines.append(f"{site_name}：{parts}")
         detail = "\n".join(detail_lines) or "无命中"
-        text = f"{summary}\n{detail}"
+        fail_block = ""
+        if fail_sites:
+            shown = fail_sites[:15]
+            fail_block = "\n\n失败站点：\n" + "\n".join(shown)
+            if len(fail_sites) > len(shown):
+                fail_block += f"\n…另 {len(fail_sites) - len(shown)} 个"
+        text = f"{summary}\n{detail}{fail_block}"
         self.__record("success" if injected else "info", text)
         if self._notify:
             self.post_message(mtype=NotificationType.Plugin,
