@@ -126,6 +126,19 @@ def _is_checking_state(state: str) -> bool:
     return "check" in state or "verif" in state
 
 
+def _torrent_tags(tor: Any) -> List[str]:
+    """兼容 qB dict（tags 为逗号字符串）与 Tr 对象（labels 为列表）的标签读取。"""
+    if isinstance(tor, dict):
+        raw = tor.get("tags") or tor.get("labels") or ""
+    else:
+        raw = getattr(tor, "labels", None) or getattr(tor, "tags", None) or ""
+    if isinstance(raw, str):
+        return [t.strip() for t in raw.split(",") if t.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(t).strip() for t in raw if str(t).strip()]
+    return []
+
+
 _DRY_RUN = False  # 试运行开关
 
 DEFAULT_UA = (
@@ -980,7 +993,10 @@ class PtSeedGroup(_PluginBase):
             # 正常添加（不暂停）：让下载器对已存在文件自动校验并开始，
             # 避免“暂停入库 -> recheck -> start”异步竞态导致种子停在 stopped/paused、
             # 手动开始后又被要求重新校验（qB 5.1/5.3 与 Tr 4.x 均有该现象）。
-            add_kwargs: Dict[str, Any] = {"is_paused": False}
+            # is_paused 也按签名探测，兼容更旧的 MP 下载器封装（不支持时用下载器默认行为，通常即开始）。
+            add_kwargs: Dict[str, Any] = {}
+            if "is_paused" in add_params:
+                add_kwargs["is_paused"] = False
             if "tag" in add_params:
                 add_kwargs["tag"] = tags or None
             elif "labels" in add_params:
@@ -1090,12 +1106,21 @@ class PtSeedGroup(_PluginBase):
             logger.debug(f"站点保种组：记录注入 hash 失败 {err}")
 
     def __repair_injected(self) -> None:
-        """每轮运行前自愈最近 24h 内本插件注入、但仍处于停止态的种子（不触碰用户手动暂停项）。"""
+        """
+        每轮运行前自愈停止态辅种种子，分两层：
+        1) 本插件近 24h 注入记录里仍停止的 hash；
+        2) 下载器中带本插件标签（默认 cross-seed，用户可改）但处于停止态的历史种子，
+           用于修复旧版本/其他用户“辅种后路径正确但全部已停止、手动开始又重新校验”的遗留任务。
+        只处理本插件记录或带本插件标签的种子，不触碰无关任务；每个下载器每轮最多处理 50 个。
+        """
         try:
-            injected = self.get_data("injected") or {}
-            if not injected:
+            services = _dl_services(self._downloaders or None)
+            if not services:
                 return
             now = time.time()
+
+            # 1) 注入记录按下载器分组
+            injected = self.get_data("injected") or {}
             by_dl: Dict[str, List[str]] = {}
             for h, v in injected.items():
                 if not isinstance(v, list) or len(v) < 2:
@@ -1104,22 +1129,62 @@ class PtSeedGroup(_PluginBase):
                 if now - ts > 24 * 3600:
                     continue
                 by_dl.setdefault(dl, []).append(h)
-            for dl, hashes in by_dl.items():
-                if len(hashes) > 50:
-                    hashes = hashes[-50:]
-                services = _dl_services([dl]) if dl else _dl_services()
-                if not services:
-                    continue
-                client = getattr(services[0][1], "instance", None)
+
+            tag = (self._tag or "").strip()
+
+            for dl_name, svc in services:
+                client = getattr(svc, "instance", None)
                 if not client:
                     continue
-                for h in hashes:
+                handled = 0
+
+                # 1a) 本插件注入记录
+                for h in by_dl.get(dl_name, [])[:50]:
                     state = _torrent_state(client, h)
                     if _is_stopped_state(state):
                         logger.info(
-                            f"站点保种组：自愈停止态种子 {h[:8]} @ {dl or services[0][0]}（{state}）"
+                            f"站点保种组：自愈注入记录停止态种子 {h[:8]} @ {dl_name}（{state}）"
                         )
                         self.__ensure_running(client, h, wait=8)
+                        handled += 1
+
+                # 1b) 按插件标签扫描历史遗留停止种子（解决旧版卡住的任务）
+                if not tag or handled >= 50:
+                    continue
+                try:
+                    torrents = None
+                    try:
+                        torrents, err = client.get_torrents(tags=tag)
+                    except TypeError:
+                        # 旧版 MP 封装不支持 tags 参数：拉全量后本地按标签过滤
+                        torrents, err = client.get_torrents()
+                    if err:
+                        torrents = None
+                    if not torrents:
+                        continue
+                    for tor in torrents:
+                        if handled >= 50:
+                            break
+                        if isinstance(tor, dict):
+                            h = tor.get("hash") or tor.get("hashString")
+                            state = str(tor.get("state") or tor.get("status") or "").lower()
+                        else:
+                            h = getattr(tor, "hashString", None) or getattr(tor, "hash", None)
+                            state = str(
+                                getattr(tor, "status", None) or getattr(tor, "state", None) or ""
+                            ).lower()
+                        if not h or not _is_stopped_state(state):
+                            continue
+                        # 双保险：封装未按标签过滤时，本地再校验一次
+                        if tag and tag not in _torrent_tags(tor):
+                            continue
+                        logger.info(
+                            f"站点保种组：自愈标签[{tag}]停止态种子 {str(h)[:8]} @ {dl_name}（{state}）"
+                        )
+                        self.__ensure_running(client, str(h), wait=8)
+                        handled += 1
+                except Exception as err:
+                    logger.debug(f"站点保种组：标签自愈跳过 {dl_name}：{err}")
         except Exception as err:
             logger.debug(f"站点保种组：注入自愈跳过 {err}")
 
