@@ -2,7 +2,7 @@
   "PtSeedGroup": {
     "name": "站点保种组",
     "description": "给 IYUU 未适配站点做辅种：复用 MP 已添加站点的 cookie 搜索种子，按文件清单指纹比对本地已完成种子，命中即注入指定下载器一起做种。读取下载器与辅种目标下载器可分别配置。运行通知报搜索/命中/成功/失败次数、各站点在各下载器的成功数量，并列出失败站点及原因。",
-    "version": "1.1.4",
+    "version": "1.1.5",
     "level": 2,
     "author": "zhaoliang",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png",
@@ -28,6 +28,16 @@
         "date": "2026-12-28",
         "changes": [
           "新增「读取下载器」选项：可单独指定从哪些下载器读取已完成种子建本地索引（留空等同辅种目标下载器）；辅种目标与读取来源可不同，读 9092 灌 9091 也支持。"
+        ]
+      },
+      "v1.1.5": {
+        "version": "1.1.5",
+        "date": "2026-12-29",
+        "changes": [
+          "修复 qBittorrent 5.1/5.3 与 Transmission 4.x 辅种后种子停在「已停止/stopped」、手动开始又触发重新校验的问题：改为正常添加（不暂停），由下载器对已存在文件自动校验并开始；添加后轮询确认状态，停止态自动启动，仍停止则强制校验后再启动。",
+          "兼容 qBittorrent 4.x/5.1/5.3 状态字段（pausedUP/pausedDL 与 stoppedUP/stoppedDL）及 Transmission 3.x/4.x（字符串状态与旧版数字状态码）；add_torrent 返回值兼容 (bool,[hash])、Torrent 对象、字典等形态；info_hash 优先从新种子文件解析，避免误用本地种 hash 导致启动/校验打错对象。",
+          "新增注入后 25 秒/70 秒后台兜底复查；每轮运行前自愈本插件近 24 小时注入但仍停止的种子（仅处理插件记录的 hash，不触碰用户手动暂停项）；recheck/start 失败写入警告日志，不再静默吞错。",
+          "「跳过校验」选项仅对 qBittorrent 生效（兼容旧 skip_checking 与 qB 5.3 seedMode 映射），Transmission 对已存在文件始终自动校验。"
         ]
       }
     }
