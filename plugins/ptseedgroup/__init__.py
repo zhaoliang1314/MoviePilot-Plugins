@@ -220,7 +220,7 @@ class PtSeedGroup(_PluginBase):
     plugin_name = "站点保种组"
     plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
-    plugin_version = "1.1.5"
+    plugin_version = "1.1.6"
     plugin_author = "zhaoliang"
     author_url = ""
     plugin_config_prefix = "ptseedgroup_"
@@ -245,6 +245,7 @@ class PtSeedGroup(_PluginBase):
     _skip_check = True
     _fail_fallback = True
     _max_search = 60
+    _site_daily_limit = 20
     _running = False
     _last_result = ""
     _stop_event: Optional[Event] = None
@@ -276,6 +277,14 @@ class PtSeedGroup(_PluginBase):
                 self._max_search = int(config.get("max_search") or 60)
             except Exception:
                 self._max_search = 60
+            raw_daily = config.get("site_daily_limit")
+            if raw_daily is None or str(raw_daily).strip() == "":
+                self._site_daily_limit = 20
+            else:
+                try:
+                    self._site_daily_limit = max(0, int(raw_daily))
+                except Exception:
+                    self._site_daily_limit = 20
         self._stop_event = Event()
 
         if not self._enabled or not self._enable_seed:
@@ -346,6 +355,7 @@ class PtSeedGroup(_PluginBase):
                 "sites": self._sites,
                 "downloaders": self._downloaders,
                 "max_search": self._max_search,
+                "site_daily_limit": self._site_daily_limit,
                 "skip_check": self._skip_check,
             },
         }
@@ -633,14 +643,31 @@ class PtSeedGroup(_PluginBase):
                         col(6, switch("fail_fallback", "校验失败降级为跳过校验重试")),
                     ),
                     row(
-                        col(6, {
+                        col(3, {
                             "component": "VTextField",
-                            "props": {"model": "max_search", "label": "每轮最多搜索次数",
+                            "props": {"model": "max_search", "label": "每轮取样条数",
                                       "placeholder": "60"},
                         }),
-                        col(6, alert("匹配只认文件清单（相对路径+字节数）完全一致，不做模糊匹配；"
-                                     "注入后正常添加，下载器自动校验已有文件并开始做种；"
-                                     "若停在停止态会自动兜底启动，兼容 qB 4.x/5.1/5.3 与 Tr 3.x/4.x。")),
+                        col(3, {
+                            "component": "VTextField",
+                            "props": {"model": "site_daily_limit",
+                                      "label": "每站每天辅种上限（默认 20，0 = 不限）",
+                                      "placeholder": "建议 10~30"},
+                        }),
+                        col(6, alert("「每轮取样条数」= 每轮从本地库里抽多少条种子去搜，每条会在勾选的"
+                                     "每个站点各搜一次（实际请求数 ≈ 取样条数 × 站点数）。"
+                                     "「每站每天辅种上限」按站点分别计数，每天零点重置，达到后该站当轮"
+                                     "直接跳过，第二天自动恢复。匹配只认文件清单（相对路径+字节数）"
+                                     "完全一致；注入后正常添加并自动校验，停止态自动兜底启动，"
+                                     "兼容 qB 4.x/5.1/5.3 与 Tr 3.x/4.x。")),
+                    ),
+                    row(
+                        col(12, alert("每站每天辅种上限强烈建议不要调高：默认 20，建议 10~30，单站单日新增"
+                                      "不要超过 50，别填几百上千。辅种虽不重复下载，但每注入一个种子都会"
+                                      "在站上多一条做种记录、多一次站点搜索请求；一天在同站批量新增几百条，"
+                                      "很容易被站方风控判为异常刷量（轻则限制搜索，重则封号）。想多辅就把上限"
+                                      "调小、拉长天数慢慢积累，或分散到多个站点，而不是把单站上限设大。"
+                                      "0 = 不限，仅在你确知该站不限制时才用。", "warning")),
                     ),
                 ],
             }
@@ -663,6 +690,7 @@ class PtSeedGroup(_PluginBase):
             "skip_check": self._skip_check,
             "fail_fallback": self._fail_fallback,
             "max_search": self._max_search,
+            "site_daily_limit": self._site_daily_limit,
         }
 
     def get_page(self) -> List[dict]:
@@ -702,6 +730,7 @@ class PtSeedGroup(_PluginBase):
             "skip_check": self._skip_check,
             "fail_fallback": self._fail_fallback,
             "max_search": self._max_search,
+            "site_daily_limit": self._site_daily_limit,
         }
 
     def __record(self, level: str, text: str) -> None:
@@ -792,6 +821,29 @@ class PtSeedGroup(_PluginBase):
             data = {k: data[k] for k in keep}
         data[key] = int(data.get(key) or 0) + n
         self.save_data("hourly", data)
+
+    def __day_key(self) -> str:
+        return datetime.now().strftime("%Y%m%d")
+
+    def __site_daily_count(self, site_name: str) -> int:
+        """取某站点当天已辅种的成功数。"""
+        data = self.get_data("daily") or {}
+        return int((data.get(self.__day_key()) or {}).get(site_name) or 0)
+
+    def __site_daily_incr(self, site_name: str, n: int = 1) -> None:
+        """累加某站点当天辅种成功数，只保留最近 7 天。"""
+        data = self.get_data("daily") or {}
+        if len(data) > 7:
+            keep = sorted(data.keys())[-7:]
+            data = {k: data[k] for k in keep}
+        day = data.setdefault(self.__day_key(), {})
+        day[site_name] = int(day.get(site_name) or 0) + n
+        self.save_data("daily", data)
+
+    def __site_daily_used(self) -> Dict[str, int]:
+        """当天各站点已用数量，供通知与页面展示。"""
+        data = self.get_data("daily") or {}
+        return dict(data.get(self.__day_key()) or {})
 
     def __tags_for(self, origin_tags: Optional[str]) -> List[str]:
         tags: List[str] = []
@@ -1230,11 +1282,18 @@ class PtSeedGroup(_PluginBase):
         matched, injected, failed, searched = [], [], [], 0
         by_site_dl = {}
         fail_sites = []
+        capped_sites = []
         stats = {"results": 0, "no_enclosure": 0, "size_skip": 0, "download_fail": 0,
                  "parse_fail": 0, "hash_exists": 0, "sig_miss": 0, "hit": 0,
                  "size_sig_hit": 0, "inject_fail": 0}
         for site in sites:
             name = site.get("name")
+            # 每站每天辅种上限：达到就整站跳过，省掉这一站的搜索请求
+            if self._site_daily_limit and self.__site_daily_count(name) >= self._site_daily_limit:
+                capped_sites.append(
+                    f"{name}（今日已 {self.__site_daily_count(name)}/{self._site_daily_limit}）")
+                logger.info(f"站点保种组：[{name}] 已达每站每日上限，本轮跳过")
+                continue
             site_stats = {"results": 0, "size_skip": 0, "download_fail": 0,
                           "parse_fail": 0, "hash_exists": 0, "sig_miss": 0,
                           "hit": 0, "size_sig_hit": 0}
@@ -1244,6 +1303,11 @@ class PtSeedGroup(_PluginBase):
                     break
                 if self._hourly_limit and self.__hour_count() >= self._hourly_limit:
                     logger.info("站点保种组：达到每小时上限，停止")
+                    break
+                if self._site_daily_limit and self.__site_daily_count(name) >= self._site_daily_limit:
+                    logger.info(f"站点保种组：[{name}] 达到每站每日上限，本轮停止该站")
+                    capped_sites.append(
+                        f"{name}（今日已 {self.__site_daily_count(name)}/{self._site_daily_limit}）")
                     break
                 keyword = sample.get("keyword") or self.__keyword_of(sample.get("title"))
                 if not keyword:
@@ -1307,6 +1371,7 @@ class PtSeedGroup(_PluginBase):
                         per_dl = by_site_dl.setdefault(name, {})
                         per_dl[hit["downloader"]] = per_dl.get(hit["downloader"], 0) + 1
                         self.__hour_incr()
+                        self.__site_daily_incr(name)
                         logger.info(f"站点保种组：已辅种 {desc}")
                     else:
                         stats["inject_fail"] += 1
@@ -1364,7 +1429,14 @@ class PtSeedGroup(_PluginBase):
             fail_block = "\n\n失败站点：\n" + "\n".join(shown)
             if len(fail_sites) > len(shown):
                 fail_block += f"\n…另 {len(fail_sites) - len(shown)} 个"
-        text = f"{summary}\n{detail}{fail_block}"
+        cap_block = ""
+        if capped_sites:
+            uniq = list(dict.fromkeys(capped_sites))
+            shown = uniq[:15]
+            cap_block = "\n\n达每站每日上限跳过：\n" + "\n".join(shown)
+            if len(uniq) > len(shown):
+                cap_block += f"\n…另 {len(uniq) - len(shown)} 个"
+        text = f"{summary}\n{detail}{fail_block}{cap_block}"
         self.__record("success" if injected else "info", text)
         if self._notify:
             self.post_message(mtype=NotificationType.Plugin,
