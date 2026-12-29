@@ -5,7 +5,7 @@ import random
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -52,6 +52,78 @@ def _added_hash(tor: Any) -> Optional[str]:
             return str(ids[0])
         return None
     return getattr(tor, "hashString", None) or getattr(tor, "hash", None) or None
+
+
+def _parse_add_result(tor: Any) -> Tuple[bool, Optional[str]]:
+    """统一解析 add_torrent 返回值：qB 封装 (bool,[hash])、Tr Torrent、dict 或 None。"""
+    if tor is None:
+        return False, None
+    if isinstance(tor, tuple):
+        ok = bool(tor[0]) if tor else False
+        return ok, _added_hash(tor)
+    if isinstance(tor, dict):
+        h = tor.get("hash") or tor.get("hashString") or tor.get("torrent_hash")
+        ids = tor.get("added_torrent_ids") or tor.get("torrent_ids")
+        if not h and isinstance(ids, list) and ids:
+            h = str(ids[0])
+        return True, (str(h) if h else None)
+    return True, _added_hash(tor)
+
+
+# Transmission 旧版 RPC 状态码 -> 字符串（transmission-rpc 新版已返回字符串，这里仅兜底）
+_TR_STATUS_NUM = {0: "stopped", 1: "checking", 2: "checking", 3: "downloading",
+                  4: "downloading", 5: "seeding", 6: "seeding"}
+
+
+def _torrent_state(client: Any, info_hash: str) -> str:
+    """
+    查询单个种子的小写状态，兼容：
+    qBittorrent 4.x(paused*/checking*) 与 5.x(stopped*/checking*)，MP 封装返回 dict；
+    Transmission 3.x/4.x（对象 .status，旧版可能为数字）。查询失败返回空串。
+    """
+    try:
+        get_torrents = getattr(client, "get_torrents", None)
+        if callable(get_torrents):
+            torrents, err = get_torrents(ids=[info_hash])
+            if not err and torrents:
+                tor = torrents[0]
+                if isinstance(tor, dict):
+                    state = tor.get("state") or tor.get("status") or ""
+                else:
+                    state = getattr(tor, "status", None) or getattr(tor, "state", None) or ""
+                state = str(state).strip().lower()
+                if state.isdigit():
+                    state = _TR_STATUS_NUM.get(int(state), state)
+                return state
+    except Exception:
+        pass
+    # 兜底：直接走底层 SDK（qbc / trc）
+    try:
+        qbc = getattr(client, "qbc", None)
+        if qbc is not None:
+            infos = qbc.torrents_info(torrent_hashes=[info_hash]) or []
+            if infos:
+                return str(getattr(infos[0], "state", "") or "").lower()
+        trc = getattr(client, "trc", None)
+        if trc is not None:
+            tor = trc.get_torrent(info_hash)
+            if tor is not None:
+                status = str(getattr(tor, "status", "") or "").strip().lower()
+                if status.isdigit():
+                    status = _TR_STATUS_NUM.get(int(status), status)
+                return status
+    except Exception:
+        pass
+    return ""
+
+
+def _is_stopped_state(state: str) -> bool:
+    """qB 4.x paused* / 5.x stopped*，Tr stopped。"""
+    return bool(state) and (state.startswith("stopped") or state.startswith("paused"))
+
+
+def _is_checking_state(state: str) -> bool:
+    return "check" in state or "verif" in state
 
 
 _DRY_RUN = False  # 试运行开关
@@ -135,7 +207,7 @@ class PtSeedGroup(_PluginBase):
     plugin_name = "站点保种组"
     plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
-    plugin_version = "1.1.4"
+    plugin_version = "1.1.5"
     plugin_author = "zhaoliang"
     author_url = ""
     plugin_config_prefix = "ptseedgroup_"
@@ -554,7 +626,8 @@ class PtSeedGroup(_PluginBase):
                                       "placeholder": "60"},
                         }),
                         col(6, alert("匹配只认文件清单（相对路径+字节数）完全一致，不做模糊匹配；"
-                                     "注入后默认暂停，不会先跑流量。")),
+                                     "注入后正常添加，下载器自动校验已有文件并开始做种；"
+                                     "若停在停止态会自动兜底启动，兼容 qB 4.x/5.1/5.3 与 Tr 3.x/4.x。")),
                     ),
                 ],
             }
@@ -900,44 +973,155 @@ class PtSeedGroup(_PluginBase):
             save_path = hit.get("save_path") or None
             logger.info(f"站点保种组：注入 {hit.get('title')} → {hit['downloader']}，保存路径 {save_path or '下载器默认路径'}")
             # qBittorrent 的 add_torrent 只接受 tag，Transmission 只接受 labels
-            add_kwargs = {"is_paused": True}
             try:
                 add_params = inspect.signature(client.add_torrent).parameters
             except (TypeError, ValueError):
                 add_params = {}
+            # 正常添加（不暂停）：让下载器对已存在文件自动校验并开始，
+            # 避免“暂停入库 -> recheck -> start”异步竞态导致种子停在 stopped/paused、
+            # 手动开始后又被要求重新校验（qB 5.1/5.3 与 Tr 4.x 均有该现象）。
+            add_kwargs: Dict[str, Any] = {"is_paused": False}
             if "tag" in add_params:
                 add_kwargs["tag"] = tags or None
             elif "labels" in add_params:
                 add_kwargs["labels"] = tags or None
+            # 仅 qB 支持跳过校验（旧 skip_checking / qB5.3 seedMode 由 MP 封装映射）；
+            # Transmission 无该参数，对已存在文件会自动校验，忽略此选项。
+            if self._skip_check and "is_skip_checking" in add_params:
+                add_kwargs["is_skip_checking"] = True
             tor = client.add_torrent(content=data, download_dir=save_path, **add_kwargs)
-            if isinstance(tor, tuple) and not tor[0]:
+            ok, ret_hash = _parse_add_result(tor)
+            if not ok:
                 self._last_inject_err = "下载器拒绝添加"
                 return False
-            if not tor:
-                self._last_inject_err = "下载器无返回"
-                return False
-            info_hash = _added_hash(tor) or hit.get("hash")
+            # 跨站辅种的 info_hash 与本地原种不同，优先用新种子内容解析出的 hash，
+            # 其次用 add 返回值，hit["hash"]（本地种）仅作最后兜底。
+            meta = _meta_from_bytes(data) or {}
+            info_hash = meta.get("info_hash") or ret_hash or hit.get("hash")
             if not info_hash:
+                logger.warning(f"站点保种组：{hit.get('title')} 已添加但无法取得 hash，跳过启动确认")
                 return True
             if tags and hasattr(client, "set_torrent_tag"):
                 try:
                     client.set_torrent_tag(ids=[info_hash], tags=tags)
                 except Exception as err:
                     logger.debug(f"站点保种组：打标签失败 {err}")
-            if not self._skip_check:
-                try:
-                    client.recheck_torrents([info_hash])
-                except Exception as err:
-                    logger.debug(f"站点保种组：触发校验失败 {err}")
-            try:
-                client.start_torrents([info_hash])
-            except Exception:
-                pass
+            # 添加后状态确认 + 延迟后台兜底，确保离开停止态
+            self.__ensure_running(client, info_hash)
+            self.__schedule_repair(client, info_hash)
+            self.__remember_injected(info_hash, hit.get("downloader"))
             return True
         except Exception as err:
             self._last_inject_err = str(err)[:120]
             logger.error(f"站点保种组：注入失败 {err}")
             return False
+
+    def __ensure_running(self, client: Any, info_hash: str, *, wait: float = 10.0) -> bool:
+        """确保种子离开停止态；校验/下载/做种/排队均视为已接管。兼容 qB 4.x/5.1/5.3、Tr 3.x/4.x。"""
+        if not info_hash:
+            return False
+
+        def _state() -> str:
+            return _torrent_state(client, info_hash)
+
+        time.sleep(2)
+        state = _state()
+        if state and not _is_stopped_state(state):
+            return True
+        try:
+            client.start_torrents([info_hash])
+        except Exception as err:
+            logger.warning(f"站点保种组：启动种子 {info_hash[:8]} 失败：{err}")
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(1)
+            state = _state()
+            if state and not _is_stopped_state(state):
+                return True
+        # 仍停止：多为添加时跳过校验或校验未触发，强制校验后再启动
+        state = _state()
+        if not state or _is_stopped_state(state):
+            try:
+                client.recheck_torrents([info_hash])
+            except Exception as err:
+                logger.warning(f"站点保种组：校验种子 {info_hash[:8]} 失败：{err}")
+            try:
+                client.start_torrents([info_hash])
+            except Exception:
+                pass
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                time.sleep(1)
+                state = _state()
+                if state and not _is_stopped_state(state):
+                    return True
+        logger.warning(
+            f"站点保种组：种子 {info_hash[:8]} 未确认进入运行态（state={state or '未知'}），后台将重试"
+        )
+        return False
+
+    def __schedule_repair(self, client: Any, info_hash: str) -> None:
+        """注入后延迟复查两次，覆盖 qB/Tr 异步校验与启动状态竞争。"""
+        def _job():
+            for delay in (25, 70):
+                time.sleep(delay)
+                try:
+                    state = _torrent_state(client, info_hash)
+                    if _is_stopped_state(state):
+                        logger.info(f"站点保种组：后台兜底启动 {info_hash[:8]}（{state}）")
+                        self.__ensure_running(client, info_hash, wait=8)
+                except Exception as err:
+                    logger.debug(f"站点保种组：后台兜底异常 {err}")
+
+        Thread(target=_job, daemon=True, name="ptseed-repair").start()
+
+    def __remember_injected(self, info_hash: str, downloader: Optional[str]) -> None:
+        """记录本插件注入的 hash，供后续运行自愈；仅保留 7 天、最多 300 条。"""
+        try:
+            injected = self.get_data("injected") or {}
+            now = int(time.time())
+            injected[info_hash] = [downloader or "", now]
+            injected = {h: v for h, v in injected.items()
+                        if isinstance(v, list) and len(v) > 1 and now - int(v[1]) < 7 * 86400}
+            if len(injected) > 300:
+                injected = dict(sorted(injected.items(), key=lambda kv: int(kv[1][1]))[-300:])
+            self.save_data("injected", injected)
+        except Exception as err:
+            logger.debug(f"站点保种组：记录注入 hash 失败 {err}")
+
+    def __repair_injected(self) -> None:
+        """每轮运行前自愈最近 24h 内本插件注入、但仍处于停止态的种子（不触碰用户手动暂停项）。"""
+        try:
+            injected = self.get_data("injected") or {}
+            if not injected:
+                return
+            now = time.time()
+            by_dl: Dict[str, List[str]] = {}
+            for h, v in injected.items():
+                if not isinstance(v, list) or len(v) < 2:
+                    continue
+                dl, ts = str(v[0] or ""), float(v[1])
+                if now - ts > 24 * 3600:
+                    continue
+                by_dl.setdefault(dl, []).append(h)
+            for dl, hashes in by_dl.items():
+                if len(hashes) > 50:
+                    hashes = hashes[-50:]
+                services = _dl_services([dl]) if dl else _dl_services()
+                if not services:
+                    continue
+                client = getattr(services[0][1], "instance", None)
+                if not client:
+                    continue
+                for h in hashes:
+                    state = _torrent_state(client, h)
+                    if _is_stopped_state(state):
+                        logger.info(
+                            f"站点保种组：自愈停止态种子 {h[:8]} @ {dl or services[0][0]}（{state}）"
+                        )
+                        self.__ensure_running(client, h, wait=8)
+        except Exception as err:
+            logger.debug(f"站点保种组：注入自愈跳过 {err}")
 
     def __run(self) -> None:
         if not self._sites:
@@ -946,6 +1130,8 @@ class PtSeedGroup(_PluginBase):
         if not self._downloaders:
             logger.warn("站点保种组：未选择下载器")
             return
+        # 先自愈上一轮注入后停在停止态的种子（仅本插件记录过的 hash）
+        self.__repair_injected()
         if IndexerModule is None:
             self.__record("error", "站点搜索模块不可用")
             return
