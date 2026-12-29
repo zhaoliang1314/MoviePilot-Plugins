@@ -24,7 +24,7 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Timer
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
@@ -270,7 +270,7 @@ class PtAllSignIn(_PluginBase):
     plugin_name = "PT全站签到"
     plugin_desc = ("遍历 MoviePilot 已添加的全部 PT 站点自动签到；复用 Cookie/账号登录，记录成功/已签/失败及失败原因，并可汇总原签到插件的历史失败记录。")
     plugin_icon = "signin.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "qingyukb（私有复刻）"
     author_url = "https://github.com/qingyukb/MoviePilot-Plugins"
     plugin_config_prefix = "ptallsignin_"
@@ -303,6 +303,10 @@ class PtAllSignIn(_PluginBase):
     _read_activity = True
     _run_once = False
     _run_once_timer: Optional[Timer] = None
+    # 漏跑自动补偿：开机/重启后若已过当日计划时间+宽限且无执行记录，延迟补跑一次
+    _catchup_on_startup = True
+    _catchup_grace_minutes = 20
+    _catchup_timer: Optional[Timer] = None
 
     # 进程级互斥：Cron 与「保存后立即执行一次」可能同时触发，避免同一轮重复签到 /
     # 并发覆盖 latest、history 数据。失败重试由宿主调度器或后台 Timer 延迟执行，不再阻塞执行线程。
@@ -350,6 +354,13 @@ class PtAllSignIn(_PluginBase):
         self._piggo_username = str(config.get("piggo_username") or "").strip()
         self._piggo_password = str(config.get("piggo_password") or "")
         self._read_activity = True
+        self._catchup_on_startup = bool(config.get("catchup_on_startup", True))
+        grace_raw = config.get("catchup_grace_minutes")
+        try:
+            self._catchup_grace_minutes = max(
+                0, min(int(grace_raw) if grace_raw not in (None, "") else 20, 240))
+        except (TypeError, ValueError):
+            self._catchup_grace_minutes = 20
         run_once = bool(config.get("run_once", False))
         self._run_once = run_once
         if clear_today:
@@ -361,6 +372,8 @@ class PtAllSignIn(_PluginBase):
             self.update_config(self._config())
         if run_once:
             self._start_run_once()
+        # 容器启动 / 配置重载后检查今日定时签到是否漏跑（关机、磁盘写满、重启错过 cron）
+        self._schedule_catchup_if_needed()
 
     def _start_run_once(self) -> None:
         """「保存后立即执行一次」：延后几秒交给后台调度器执行，不阻塞保存配置的请求。
@@ -391,6 +404,111 @@ class PtAllSignIn(_PluginBase):
             self.run_sign_in()
         except Exception:
             logger.exception("PT全站签到：保存后立即执行失败")
+
+    @staticmethod
+    def _now_shanghai() -> datetime:
+        """统一使用北京时间（容器系统时区可能为 UTC），用于计划窗口与当天判定。"""
+        return datetime.now(timezone(timedelta(hours=8)))
+
+    @staticmethod
+    def _parse_cron_hour_minute(cron: str) -> Optional[Tuple[int, int]]:
+        """从 5 段 Cron 解析「时、分」；非固定数字表达式（如 */15）返回 None 走默认 08:25。"""
+        try:
+            parts = str(cron or "").split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                minute, hour = int(parts[0]), int(parts[1])
+                if 0 <= minute <= 59 and 0 <= hour <= 23:
+                    return hour, minute
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    @classmethod
+    def _catchup_decision(cls, now_dt: datetime, cron: str,
+                          grace_minutes: int, last_run_date: Optional[str]
+                          ) -> Tuple[bool, str]:
+        """纯判定：当前是否应触发漏跑补偿，返回（是否补跑, 原因）。"""
+        hm = cls._parse_cron_hour_minute(cron) or (8, 25)
+        scheduled = now_dt.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+        deadline = scheduled + timedelta(minutes=max(0, int(grace_minutes or 0)))
+        today = now_dt.strftime("%Y-%m-%d")
+        if last_run_date == today:
+            return False, "today_already_ran"
+        if now_dt < deadline:
+            return False, "before_window"
+        return True, "missed_window"
+
+    def _mark_run_today(self) -> None:
+        """持久化「今天已启动过签到」，供重启后的漏跑补偿去重。
+
+        只要真正进入执行（含失败）就标记，避免同一轮故障在每次重启时反复补跑；
+        当天失败站点仍由既有失败重试机制处理，次日标记自动失效。
+        """
+        try:
+            now_dt = self._now_shanghai()
+            self.save_data("catchup_state", {
+                "last_run_date": now_dt.strftime("%Y-%m-%d"),
+                "last_run_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        except Exception:
+            logger.debug("PT全站签到：写入漏跑补偿标记失败", exc_info=True)
+
+    def _read_last_run_date(self) -> Optional[str]:
+        try:
+            state = self.get_data("catchup_state")
+            if isinstance(state, dict):
+                value = state.get("last_run_date")
+                return str(value) if value else None
+        except Exception:
+            logger.debug("PT全站签到：读取漏跑补偿标记失败", exc_info=True)
+        return None
+
+    def _schedule_catchup_if_needed(self) -> None:
+        """init_plugin 末尾调用：错过当日计划时间+宽限且无执行记录时，延迟自动补跑一次。"""
+        if not self._enabled or not self._catchup_on_startup or self._run_once:
+            return
+        try:
+            now_dt = self._now_shanghai()
+            last_date = self._read_last_run_date()
+            should, reason = self._catchup_decision(
+                now_dt, self._cron, self._catchup_grace_minutes, last_date)
+            if not should:
+                logger.info(
+                    f"PT全站签到：漏跑补偿检查跳过（{reason}，北京时间 "
+                    f"{now_dt:%Y-%m-%d %H:%M}，最近执行日={last_date or '无'}）")
+                return
+            logger.warning(
+                "PT全站签到：检测到今日定时签到可能未执行（已过计划时间+宽限且无执行记录），"
+                "将在 120 秒后自动补跑一次")
+            # init_plugin 阶段宿主调度器可能尚未启动（实测 oncejob 会报“调度器未运行”），
+            # 这里直接用进程内 Timer 延迟执行：120 秒后 MP 与网络通常已就绪，
+            # 若期间重载/停用，stop_service 会取消该 Timer；重启后 init 会重新评估。
+            timer = Timer(120, self._catchup_task)
+            timer.daemon = True
+            self._catchup_timer = timer
+            timer.start()
+        except Exception:
+            logger.exception("PT全站签到：漏跑补偿检查异常")
+
+    def _catchup_task(self) -> None:
+        """漏跑补偿后台任务：触发前二次确认，避免与正常 cron / 手动任务重复。"""
+        try:
+            if not self._enabled:
+                return
+            event = getattr(self, "_stop_event", None)
+            if event is not None and event.is_set():
+                return
+            now_dt = self._now_shanghai()
+            last_date = self._read_last_run_date()
+            should, reason = self._catchup_decision(
+                now_dt, self._cron, self._catchup_grace_minutes, last_date)
+            if not should:
+                logger.info(f"PT全站签到：漏跑补偿任务触发时无需补跑（{reason}）")
+                return
+            logger.info("PT全站签到：开始执行开机/重启漏跑补偿")
+            self.run_sign_in(allow_retry=True)
+        except Exception:
+            logger.exception("PT全站签到：漏跑补偿执行失败")
 
     @staticmethod
     def _parse_site_ids(raw: Any) -> Tuple[List[int], bool]:
@@ -435,6 +553,8 @@ class PtAllSignIn(_PluginBase):
             "piggo_password": self._piggo_password,
             "site_rules": self._site_rules,
             "run_once": self._run_once,
+            "catchup_on_startup": self._catchup_on_startup,
+            "catchup_grace_minutes": self._catchup_grace_minutes,
         }
 
     def _browserless_tokens(self) -> List[str]:
@@ -688,6 +808,13 @@ class PtAllSignIn(_PluginBase):
                       type="number", min=0, max=5, placeholder="默认 1"),
                 field("VTextField", "retry_delay_minutes", "失败重试间隔（分钟）", 3,
                       type="number", min=1, max=1440, placeholder="默认 10")),
+            row(field("VSwitch", "catchup_on_startup", "漏跑自动补签（开机/重启后）", 6,
+                      hint="错过每日定时签到时，启动后自动补一次，当天仅一次",
+                      **{"persistent-hint": True}),
+                field("VTextField", "catchup_grace_minutes", "补签宽限（分钟）", 6,
+                      type="number", min=0, max=240, placeholder="默认 20",
+                      hint="超过计划时间 + 宽限仍无执行记录才补跑",
+                      **{"persistent-hint": True})),
             section("站点", "mdi-account-multiple-outline"),
             row(field("VSelect", "site_ids", "签到站点", 12, items=options, multiple=True,
                       chips=True, clearable=True, hint="「全部站点」包含后续新增站点",
@@ -2094,6 +2221,8 @@ class PtAllSignIn(_PluginBase):
             logger.warning("PT全站签到：上一轮仍在执行，本次跳过，避免重复签到")
             return
         try:
+            # 任何一轮真正开始执行都记录当天已运行，供开机漏跑补偿判定，避免重启后重复补签
+            self._mark_run_today()
             self._run_sign_in_locked(allow_retry)
         finally:
             PtAllSignIn._run_lock.release()
@@ -2448,7 +2577,8 @@ class PtAllSignIn(_PluginBase):
         event = getattr(self, "_stop_event", None)
         if event is not None:
             event.set()
-        for attr, label in (("_retry_timer", "失败重试"), ("_run_once_timer", "立即执行")):
+        for attr, label in (("_retry_timer", "失败重试"), ("_run_once_timer", "立即执行"),
+                            ("_catchup_timer", "漏跑补偿")):
             timer = getattr(self, attr, None)
             if timer is not None:
                 try:
@@ -2459,7 +2589,8 @@ class PtAllSignIn(_PluginBase):
         remove_once = getattr(scheduler_sdk, "remove_plugin_once_job", None) if scheduler_sdk else None
         if callable(remove_once):
             plugin_id = self.__class__.__name__
-            for job_id in ("signin_once", "retry_1", "retry_2", "retry_3", "retry_4", "retry_5"):
+            for job_id in ("signin_once", "catchup_once",
+                           "retry_1", "retry_2", "retry_3", "retry_4", "retry_5"):
                 try:
                     remove_once(plugin_id, job_id)
                 except Exception:
