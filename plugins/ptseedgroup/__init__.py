@@ -1195,9 +1195,25 @@ class PtSeedGroup(_PluginBase):
                 enclosure, site, referer=getattr(tor, "page_url", None))
         return None
 
+    def __search_site(self, indexer, site, name, keyword, quiet=False):
+        """跑一次站点搜索。返回 (结果列表, 观察对象, 异常文本)，异常文本为空表示调用没抛错。"""
+        obs = None
+        try:
+            if capture_site_search_observation is not None:
+                with capture_site_search_observation() as _obs:
+                    results = indexer.search_torrents(site=site, keyword=keyword) or []
+                obs = _obs
+            else:
+                results = indexer.search_torrents(site=site, keyword=keyword) or []
+        except Exception as err:
+            return [], None, str(err) or err.__class__.__name__
+        if not quiet:
+            logger.debug(f"站点保种组：[{name}] 「{keyword}」→ {len(results)} 条")
+        return list(results), obs, ""
+
     @staticmethod
-    @staticmethod
-    def __keyword_of(title: str) -> str:
+    def _title_parts(title: str) -> Dict[str, str]:
+        """把种子标题拆成「中文名 / 英文名 / 年份 / 季集」四块，供关键词组装用。"""
         raw = title or ""
         for ch in ("_", ".", "[", "]", "【", "】", "(", ")", "（", "）"):
             raw = raw.replace(ch, " ")
@@ -1206,8 +1222,6 @@ class PtSeedGroup(_PluginBase):
         year_txt = year.group(0) if year else ""
         se = re.search(r"[sS]\d{1,2}([eE]\d{1,3})?", raw)
         se_txt = se.group(0).upper() if se else ""
-        # 中文标题：按顺序拼片名，剔除「简繁中字 / 国语 / 粤语」这类标签词，
-        # 避免拿「简繁中字」去搜站内（大小不符的根源之一）
         cn_tags = ("中字", "简繁", "简中", "繁中", "双语", "中英", "国语", "粤语", "国配",
                    "台配", "字幕", "内嵌", "外挂", "无字", "特效", "合集", "全集")
         cn_parts = []
@@ -1218,14 +1232,6 @@ class PtSeedGroup(_PluginBase):
             seg = " ".join(seg.split())
             if len(seg) >= 2 and seg not in cn_parts:
                 cn_parts.append(seg)
-        if cn_parts:
-            kw = " ".join(cn_parts)
-            if year_txt and year_txt not in kw:
-                kw = f"{kw} {year_txt}"
-            if se_txt and se_txt not in kw.upper():
-                kw = f"{kw} {se_txt}"
-            return kw.strip()[:40]
-        # 英文标题：去掉分辨率/编码/音轨/组名碎片，保留片名 + 年份 + 季集
         stop = {"2160p", "1080p", "720p", "480p", "1080", "2160", "720", "4k", "8k", "web",
                 "webdl", "web-dl", "bluray", "blu-ray", "remux", "hdtv", "complete", "mkv",
                 "mp4", "chs", "cht", "edition", "proper", "repack", "internal", "10bit",
@@ -1233,8 +1239,10 @@ class PtSeedGroup(_PluginBase):
         stop_sub = ("x264", "x265", "h264", "h265", "hevc", "avc", "dts", "aac", "truehd",
                     "atmos", "remux", "web", "bluray", "blu-ray", "hdtv", "uhd", "ddp",
                     "hdr", "dv", "sdr")
-        parts = []
+        en_parts = []
         for token in raw.split():
+            if re.match(r"^[\u4e00-\u9fff]", token):
+                continue
             low = token.lower()
             if low in stop or re.fullmatch(r"(19|20)\d{2}", token):
                 continue
@@ -1244,13 +1252,38 @@ class PtSeedGroup(_PluginBase):
                 continue
             if re.fullmatch(r"\d{1,2}-[A-Za-z0-9]+", token):
                 continue
-            parts.append(token)
-        kw = " ".join(parts[:5])
-        if year_txt:
-            kw = f"{kw} {year_txt}"
-        if se_txt:
-            kw = f"{kw} {se_txt}"
-        return kw.strip()[:60]
+            en_parts.append(token)
+        return {"cn": " ".join(cn_parts), "en": " ".join(en_parts[:5]),
+                "year": year_txt, "se": se_txt}
+
+    @staticmethod
+    def __compose(words: str, year: str, se: str, limit: int) -> str:
+        kw = (words or "").strip()
+        if not kw:
+            return ""
+        if year and year not in kw:
+            kw = f"{kw} {year}"
+        if se and se not in kw.upper():
+            kw = f"{kw} {se}"
+        return kw.strip()[:limit]
+
+    @classmethod
+    def __keyword_of(cls, title: str) -> str:
+        """主关键词：中英混合标题优先用英文原名（PT 站内多为英文发布名），纯中文标题才用中文名。"""
+        p = cls._title_parts(title)
+        if p["en"] and len(p["en"]) >= 3:
+            return cls.__compose(p["en"], p["year"], p["se"], 60)
+        if p["cn"]:
+            return cls.__compose(p["cn"], p["year"], p["se"], 40)
+        return (title or "").strip()[:40]
+
+    @classmethod
+    def __fallback_keyword_of(cls, title: str) -> str:
+        """备用关键词：主词用英文时补中文名（中文站/译名站用），主词是中文时不补（英文站用英文主词已覆盖）。"""
+        p = cls._title_parts(title)
+        if p["en"] and len(p["en"]) >= 3 and p["cn"]:
+            return cls.__compose(p["cn"], p["year"], p["se"], 40)
+        return ""
 
     def __inject(self, hit: dict, data: bytes, origin_tags: Optional[str]) -> bool:
         if _DRY_RUN:
@@ -1588,7 +1621,8 @@ class PtSeedGroup(_PluginBase):
                 continue
             site_stats = {"results": 0, "size_skip": 0, "download_fail": 0,
                           "parse_fail": 0, "hash_exists": 0, "sig_miss": 0,
-                          "hit": 0, "size_sig_hit": 0, "excluded": 0}
+                          "hit": 0, "size_sig_hit": 0, "excluded": 0,
+                          "alt_used": 0, "alt_hit": 0}
             site_searched, site_errors = 0, []
             hard_fail, soft_empty = 0, 0
             for sample in picks:
@@ -1605,19 +1639,12 @@ class PtSeedGroup(_PluginBase):
                 keyword = sample.get("keyword") or self.__keyword_of(sample.get("title"))
                 if not keyword:
                     continue
-                obs = None
-                try:
-                    if capture_site_search_observation is not None:
-                        with capture_site_search_observation() as _obs:
-                            results = indexer.search_torrents(site=site, keyword=keyword) or []
-                        obs = _obs
-                    else:
-                        results = indexer.search_torrents(site=site, keyword=keyword) or []
-                except Exception as err:
-                    logger.warn(f"站点保种组：{name} 搜索「{keyword}」失败 {err}")
-                    site_errors.append(str(err)[:120])
+                results, obs, err_txt = self.__search_site(indexer, site, name, keyword)
+                if err_txt:
+                    logger.warn(f"站点保种组：{name} 搜索「{keyword}」失败 {err_txt}")
+                    site_errors.append(err_txt[:120])
                     hard_fail += 1
-                    if self.__is_auth_error(str(err)) or hard_fail >= 2:
+                    if self.__is_auth_error(err_txt) or hard_fail >= 2:
                         reason = self.__site_fail_reason(site_errors, "连续 2 次搜索异常")
                         unreachable[name] = reason
                         logger.warning(f"站点保种组：[{name}] 熔断，本轮不再搜索：{reason}")
@@ -1632,12 +1659,32 @@ class PtSeedGroup(_PluginBase):
                         unreachable[name] = reason
                         logger.warning(f"站点保种组：[{name}] 熔断，本轮不再搜索：{reason}")
                         break
+                    if obs.outcome == "deferred":
+                        # MP 判定该站仍在冷却/额度等待上限内，继续搜只会整轮空转
+                        reason = f"站点请求被 MP 限流延后（{str(obs.error)[:60]}），本轮跳过"
+                        unreachable[name] = reason
+                        logger.warning(f"站点保种组：[{name}] 熔断，本轮不再搜索：{reason}")
+                        break
                     hard_fail += 1
                     if hard_fail >= 2:
                         reason = self.__site_fail_reason(site_errors, "连续 2 次搜索报错")
                         unreachable[name] = reason
                         logger.warning(f"站点保种组：[{name}] 熔断，本轮不再搜索：{reason}")
                         break
+                # 备用关键词：中英混合标题主词是英文全名，中文译名站用英文搜不到，
+                # 0 结果且无报错时用中文名补搜一次（只在这一种情况多花一次请求）
+                if not results and not (obs is not None and obs.error):
+                    alt = self.__fallback_keyword_of(sample.get("title"))
+                    if alt and alt != keyword:
+                        time.sleep(random.uniform(0.6, 1.2))
+                        r2, obs2, e2 = self.__search_site(indexer, site, name, alt, quiet=True)
+                        site_stats["alt_used"] += 1
+                        if r2:
+                            results = r2
+                            site_stats["alt_hit"] += len(r2)
+                            logger.debug(f"站点保种组：[{name}] 备用词「{alt}」补中 {len(r2)} 条")
+                        elif e2:
+                            logger.debug(f"站点保种组：[{name}] 备用词「{alt}」也失败：{e2[:80]}")
                 if results:
                     hard_fail, soft_empty = 0, 0
                 else:
@@ -1739,13 +1786,14 @@ class PtSeedGroup(_PluginBase):
                         f"大小不符 {site_stats['size_skip']}，下载失败 {site_stats['download_fail']}，"
                         f"解析失败 {site_stats['parse_fail']}，已存在 {site_stats['hash_exists']}，"
                         f"指纹不符 {site_stats['sig_miss']}，命中 {site_stats['hit']}"
-                        f"（大小兜底 {site_stats['size_sig_hit']}），排除 {site_stats['excluded']}）")
+                        f"（大小兜底 {site_stats['size_sig_hit']}），排除 {site_stats['excluded']}，"
+                        f"备用词补搜 {site_stats['alt_used']} 次补中 {site_stats['alt_hit']} 条）")
             if not site_stats["hit"]:
                 reasons = []
                 if site_errors:
                     reasons.append(f"搜索异常 {len(site_errors)} 次：{site_errors[0]}")
                 if site_searched and not site_stats["results"]:
-                    reasons.append(f"未搜索到可下载数据（搜索 {site_searched} 次）")
+                    reasons.append(f"未搜索到可下载数据（搜索 {site_searched} 次，疑似 Cookie 失效或站点搜索异常，建议在 MP 站点管理复核）")
                 if site_stats["results"]:
                     cats = []
                     for key, label in (("size_skip", "大小不符"),
