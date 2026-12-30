@@ -61,6 +61,7 @@ from .core import (
     is_signin_record,
     login as site_login,
     message_bonus,
+    moved_host_hint,
     normalize_site_ids,
     parse_rules,
     read_activity,
@@ -270,7 +271,7 @@ class PtAllSignIn(_PluginBase):
     plugin_name = "PT全站签到"
     plugin_desc = ("遍历 MoviePilot 已添加的全部 PT 站点自动签到；复用 Cookie/账号登录，记录成功/已签/失败及失败原因，并可汇总原签到插件的历史失败记录。")
     plugin_icon = "signin.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "qingyukb（私有复刻）"
     author_url = "https://github.com/qingyukb/MoviePilot-Plugins"
     plugin_config_prefix = "ptallsignin_"
@@ -2423,7 +2424,23 @@ class PtAllSignIn(_PluginBase):
     def _now() -> str:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    def _apply_moved_hints(self, results: List[Dict[str, str]]) -> None:
+        """失败站点若域名已迁移，在消息里补一句可用地址，省得对着超时/404 猜。"""
+        try:
+            urls = {str(getattr(site, "name", "") or ""): str(getattr(site, "url", "") or "")
+                    for site in SiteOper().list_order_by_pri()}
+        except Exception:
+            return
+        for item in results:
+            if str(item.get("status") or "") != "failed":
+                continue
+            hint = moved_host_hint(urls.get(str(item.get("site") or ""), ""))
+            if hint and hint not in str(item.get("message") or ""):
+                item["message"] = (f"{item.get('message') or ''}；"
+                                   f"站点可能已迁移到 {hint}，建议更新站点地址")
+
     def _finish(self, results: List[Dict[str, str]]) -> None:
+        self._apply_moved_hints(results)
         results = self._save_results(results)
         signed = sum(item.get("status") == "success" for item in results)
         already = sum(item.get("status") == "already" for item in results)
