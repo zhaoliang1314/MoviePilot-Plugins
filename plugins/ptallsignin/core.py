@@ -389,7 +389,33 @@ DOMAIN_ALIASES = {
     "uhddolby.com": "hddolby.com",      # 高清杜比换域名
     "upxin.net": "hdupt.com",           # 好多油（HDU）备用域名
     "haidan.video": "haidan.cc",        # 海胆之家旧域名
+    "muxuege.org": "pt.muxuege.org",  # 慕雪阁换域名
+    "xloli.cc": "mua.xloli.cc",       # 萝莉换域名
+    "t-baozi.cc": "p.t-baozi.cc",     # 包子换域名
 }
+
+
+# 站点换域名后，签到请求仍指向旧域名时给出明确建议（只提示，不改动用户站点配置）。
+MOVED_HOSTS = {
+    "uhddolby.com": "www.uhddolby.com",
+    "muxuege.org": "pt.muxuege.org",
+    "xloli.cc": "mua.xloli.cc",
+    "t-baozi.cc": "p.t-baozi.cc",
+    "0ff.cc": "pt.0ff.cc",
+}
+
+
+def moved_host_hint(url: str) -> Optional[str]:
+    """站点换过域名时给出可用地址；已经是新域名则返回 None。"""
+    host = normalize_host(str(url or ""))
+    if not host:
+        return None
+    for old, new in MOVED_HOSTS.items():
+        if host == new or host.endswith("." + new):
+            return None
+        if host == old or host.endswith("." + old):
+            return "https://" + new + "/"
+    return None
 
 
 def preset_for_host(host: str) -> Optional[Dict[str, Any]]:
