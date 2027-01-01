@@ -228,7 +228,7 @@ class PtSeedGroup(_PluginBase):
     plugin_name = "站点保种组"
     plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "zhaoliang"
     author_url = ""
     plugin_config_prefix = "ptseedgroup_"
@@ -258,6 +258,7 @@ class PtSeedGroup(_PluginBase):
     _daily_run_limit = 2
     _fail_retry_limit = 1
     _exclude_keywords: List[str] = []
+    _skip_cached = True
     _running = False
     _last_result = ""
     _stop_event: Optional[Event] = None
@@ -280,6 +281,9 @@ class PtSeedGroup(_PluginBase):
             self._inherit_tags = bool(config.get("inherit_tags"))
             self._retry_first = bool(config.get("retry_first"))
             self._skip_check = bool(config.get("skip_check"))
+            # 站点级「已辅种」缓存开关，历史配置里没有这一项时默认打开
+            self._skip_cached = (True if config.get("skip_cached") is None
+                                 else bool(config.get("skip_cached")))
             self._fail_fallback = bool(config.get("fail_fallback"))
             try:
                 self._hourly_limit = int(config.get("hourly_limit") or 0)
@@ -694,6 +698,12 @@ class PtSeedGroup(_PluginBase):
                         col(6, switch("fail_fallback", "校验失败降级为跳过校验重试")),
                     ),
                     row(
+                        col(6, switch("skip_cached", "站点已辅种就不再搜（省搜索请求）")),
+                        col(6, alert("打开后：某条种子已在某站辅种成功过，之后不再向该站搜这条种子"
+                                     "（缓存 180 天，每站最多记 8000 条）；关闭则恢复每次都搜。"
+                                     "插件页表格里这类站点会标成「已辅种跳过」。", "info")),
+                    ),
+                    row(
                         col(3, {
                             "component": "VTextField",
                             "props": {"model": "max_search", "label": "每轮取样条数",
@@ -791,24 +801,193 @@ class PtSeedGroup(_PluginBase):
             "daily_run_limit": self._daily_run_limit,
             "fail_retry_limit": self._fail_retry_limit,
             "exclude_keywords": ",".join(self._exclude_keywords),
+            "skip_cached": self._skip_cached,
         }
 
+    PAGE_STYLE = """
+.ptsg-page { display: flex; flex-direction: column; gap: 12px;
+  width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.ptsg-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ptsg-stat { border: 1px solid rgba(var(--v-theme-on-surface), .08); border-radius: 8px;
+  padding: 10px 12px; box-sizing: border-box; }
+.ptsg-stat-head { display: flex; align-items: center; gap: 4px; }
+.ptsg-stat-label { font-size: .75rem; font-weight: 600; line-height: 1.25; }
+.ptsg-stat-num { margin-top: 6px; font-size: 1.15rem; font-weight: 700; line-height: 1.05;
+  font-variant-numeric: tabular-nums; }
+.ptsg-updated { color: rgba(var(--v-theme-on-surface), .62); font-size: .75rem; line-height: 1.25; }
+.ptsg-num-info { color: rgb(var(--v-theme-info)); }
+.ptsg-num-success { color: rgb(var(--v-theme-success)); }
+.ptsg-num-error { color: rgb(var(--v-theme-error)); }
+.ptsg-num-warning { color: rgb(var(--v-theme-warning)); }
+.ptsg-num-grey { color: rgba(var(--v-theme-on-surface), .42); }
+.ptsg-section-block { display: flex; flex-direction: column; gap: 6px;
+  width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.ptsg-section { display: flex; align-items: center; gap: 8px; }
+.ptsg-table-wrap { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box;
+  overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain;
+  border: 1px solid rgba(var(--v-theme-on-surface), .08); border-radius: 8px; }
+.ptsg-table { min-width: 0; }
+.ptsg-table table { width: 100%; min-width: 0; table-layout: fixed; }
+.ptsg-table th, .ptsg-table td { vertical-align: middle; }
+.ptsg-table th:nth-child(1), .ptsg-table td:nth-child(1) { width: 26%; }
+.ptsg-table th:nth-child(2), .ptsg-table td:nth-child(2) { width: 24%; }
+.ptsg-table th:nth-child(3), .ptsg-table td:nth-child(3) { width: 50%; }
+.ptsg-status-cell { white-space: nowrap; }
+.ptsg-site { font-weight: 600; line-height: 1.25; }
+.ptsg-result { font-size: .84rem; line-height: 1.45; word-break: break-word;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) {
+  .ptsg-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ptsg-stat { padding: 8px 10px; }
+  .ptsg-table { min-width: 560px; }
+  .ptsg-table th, .ptsg-table td { padding-left: 6px; padding-right: 6px; }
+  .ptsg-result { font-size: .8rem; }
+}
+"""
+
+    # 状态优先级：数字越小越靠前，一眼先看到没成功的
+    STATUS_META = {
+        "fail": {"label": "辅种失败", "color": "error", "icon": "mdi-close-circle", "rank": 0},
+        "unreachable": {"label": "站点不通", "color": "deep-orange",
+                        "icon": "mdi-lan-disconnect", "rank": 1},
+        "partial": {"label": "中途掉线", "color": "warning",
+                    "icon": "mdi-alert-decagram", "rank": 2},
+        "success": {"label": "辅种成功", "color": "success", "icon": "mdi-check-circle", "rank": 3},
+        "idle": {"label": "无候选", "color": "grey",
+                 "icon": "mdi-minus-circle-outline", "rank": 4},
+        "capped": {"label": "已达上限", "color": "grey", "icon": "mdi-timer-sand", "rank": 5},
+        "cached": {"label": "已辅种跳过", "color": "grey", "icon": "mdi-history", "rank": 6},
+    }
+
     def get_page(self) -> List[dict]:
-        history = self.get_data("history") or []
-        if not history:
-            return [{"component": "VAlert", "props": {"type": "info", "text": "暂无运行记录"}}]
-        content = []
-        for item in list(reversed(history))[:10]:
-            content.append({
-                "component": "VAlert",
-                "props": {
-                    "type": item.get("type") or "info",
-                    "variant": "tonal",
-                    "title": item.get("time"),
-                    "text": item.get("text"),
-                },
-            })
-        return [{"component": "div", "content": content}]
+        """插件详情页：顶部四个数字卡 + 站点｜状态｜结果 彩色表格。"""
+        last = self.get_data("last_run") or {}
+        rows = list(last.get("rows") or [])
+        if not rows:
+            history = self.get_data("history") or []
+            if not history:
+                return [{"component": "VAlert", "props": {"type": "info", "variant": "tonal",
+                                                          "text": "暂无运行记录"}}]
+            return [{"component": "style", "text": self.PAGE_STYLE},
+                    {"component": "div", "props": {"class": "ptsg-page"}, "content": [
+                        {"component": "VAlert",
+                         "props": {"type": "info", "variant": "tonal",
+                                   "text": str(history[-1].get("text") or "")}}]}]
+        summary = last.get("summary") or {}
+        metrics = [
+            ("辅种成功", summary.get("injected", 0), "success", "mdi-check-circle"),
+            ("辅种失败", summary.get("failed", 0), "error", "mdi-alert-circle-outline"),
+            ("站点不通", summary.get("unreachable", 0), "warning", "mdi-lan-disconnect"),
+            ("已辅种跳过", summary.get("cached_skip", 0), "grey", "mdi-history"),
+        ]
+        body: List[dict] = [{"component": "div", "props": {"class": "ptsg-stats"},
+                             "content": [self.__stat(*m) for m in metrics]}]
+        if last.get("time"):
+            body.append({"component": "div", "props": {"class": "ptsg-updated"},
+                         "text": (f"最近一轮 {last.get('time')} 开始 → "
+                                  f"{last.get('finished') or '未结束'} 结束"
+                                  f"（搜索 {summary.get('searched', 0)} 次 · "
+                                  f"命中 {summary.get('matched', 0)}）")})
+        rows.sort(key=lambda r: (
+            self.STATUS_META.get(str(r.get("status")),
+                                 self.STATUS_META["idle"])["rank"], str(r.get("site") or "")))
+        table_rows = []
+        for row in rows:
+            meta = self.STATUS_META.get(str(row.get("status")), self.STATUS_META["idle"])
+            table_rows.append({"component": "tr", "content": [
+                {"component": "td", "content": [
+                    {"component": "div", "props": {"class": "ptsg-site"},
+                     "text": str(row.get("site") or "未知站点")}]},
+                {"component": "td", "props": {"class": "ptsg-status-cell"}, "content": [
+                    {"component": "VChip",
+                     "props": {"size": "small", "variant": "tonal", "color": meta["color"],
+                               "prepend-icon": meta["icon"]},
+                     "text": str(row.get("label") or meta["label"])}]},
+                {"component": "td", "props": {"class": "ptsg-result"},
+                 "text": str(row.get("result") or "—")},
+            ]})
+        table = {"component": "div", "props": {"class": "ptsg-table-wrap"}, "content": [
+            {"component": "VTable",
+             "props": {"density": "compact", "hover": True, "class": "ptsg-table"},
+             "content": [
+                 {"component": "thead", "content": [
+                     {"component": "tr", "content": [
+                         {"component": "th", "text": "站点"},
+                         {"component": "th", "text": "状态"},
+                         {"component": "th", "text": "结果"}]}]},
+                 {"component": "tbody", "content": table_rows}]}]}
+        body.append({"component": "div", "props": {"class": "ptsg-section-block"}, "content": [
+            {"component": "div", "props": {"class": "ptsg-section"}, "content": [
+                {"component": "VChip",
+                 "props": {"size": "small", "variant": "tonal", "color": "primary",
+                           "prepend-icon": "mdi-seed"},
+                 "text": f"本轮站点明细（{len(rows)}）"}]},
+            table]})
+        return [{"component": "style", "text": self.PAGE_STYLE},
+                {"component": "div", "props": {"class": "ptsg-page"}, "content": body}]
+
+    @staticmethod
+    def __stat(label: str, value: Any, color: str, icon: str) -> Dict[str, Any]:
+        """顶部摘要卡：数字为 0 时转灰，避免一片彩色。"""
+        tone = color if value else "grey"
+        return {"component": "div", "props": {"class": "ptsg-stat"}, "content": [
+            {"component": "div", "props": {"class": "ptsg-stat-head"}, "content": [
+                {"component": "VIcon", "props": {"size": "x-small", "color": tone}, "text": icon},
+                {"component": "span", "props": {"class": "ptsg-stat-label"}, "text": label}]},
+            {"component": "div", "props": {"class": "ptsg-stat-num ptsg-num-" + tone},
+             "text": str(value)}]}
+
+    # ---- 站点级「已辅种」缓存：某条种子在某站辅种过，之后不再向该站搜这条 ----
+    CACHE_TTL_DAYS = 180
+    CACHE_PER_SITE = 8000
+
+    def __site_cache(self) -> Dict[str, Dict[str, float]]:
+        data = self.get_data("site_done") or {}
+        return data if isinstance(data, dict) else {}
+
+    def __cache_hit(self, cache: Dict[str, Dict[str, float]], site_name: str,
+                    sample_hash: Optional[str]) -> bool:
+        if not self._skip_cached or not sample_hash:
+            return False
+        ts = float((cache.get(site_name) or {}).get(str(sample_hash)) or 0)
+        if not ts:
+            return False
+        return (time.time() - ts) < self.CACHE_TTL_DAYS * 24 * 3600
+
+    def __cache_mark(self, cache: Dict[str, Dict[str, float]], site_name: str,
+                     sample_hash: Optional[str]) -> None:
+        if not self._skip_cached or not sample_hash:
+            return
+        bucket = cache.setdefault(site_name, {})
+        bucket[str(sample_hash)] = time.time()
+        if len(bucket) > self.CACHE_PER_SITE:
+            keep = sorted(bucket.items(), key=lambda kv: kv[1])[-self.CACHE_PER_SITE:]
+            cache[site_name] = dict(keep)
+        if len(cache) > 200:
+            for key in sorted(cache.keys())[:-200]:
+                cache.pop(key, None)
+
+    def __cache_flush(self, cache: Dict[str, Dict[str, float]]) -> None:
+        """存盘前清掉过期项，避免数据无界增长。"""
+        if not self._skip_cached:
+            return
+        limit = self.CACHE_TTL_DAYS * 24 * 3600
+        now = time.time()
+        cleaned = {}
+        for site_name, bucket in cache.items():
+            if not isinstance(bucket, dict):
+                continue
+            alive = {}
+            for key, val in bucket.items():
+                try:
+                    ts = float(val)
+                except Exception:
+                    continue
+                if ts and now - ts < limit:
+                    alive[str(key)] = ts
+            if alive:
+                cleaned[site_name] = alive
+        self.save_data("site_done", cleaned)
 
     # ------------------------------------------------------------ 内部
     def __config(self) -> Dict[str, Any]:
@@ -835,6 +1014,7 @@ class PtSeedGroup(_PluginBase):
             "daily_run_limit": self._daily_run_limit,
             "fail_retry_limit": self._fail_retry_limit,
             "exclude_keywords": ",".join(self._exclude_keywords),
+            "skip_cached": self._skip_cached,
         }
 
     def __record(self, level: str, text: str) -> None:
@@ -1553,6 +1733,7 @@ class PtSeedGroup(_PluginBase):
             logger.warn(f"站点保种组：断点写入失败 {err}")
 
     def __run(self) -> None:
+        run_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if not self._sites:
             logger.warn("站点保种组：未选择站点")
             return
@@ -1640,6 +1821,9 @@ class PtSeedGroup(_PluginBase):
         by_site_dl = {}
         fail_sites = []
         capped_sites = []
+        site_rows: List[dict] = []
+        site_cache = self.__site_cache()
+        cached_skip = 0
         stats = {"results": 0, "no_enclosure": 0, "size_skip": 0, "download_fail": 0,
                  "parse_fail": 0, "hash_exists": 0, "sig_miss": 0, "hit": 0,
                  "size_sig_hit": 0, "inject_fail": 0, "excluded": 0}
@@ -1656,6 +1840,9 @@ class PtSeedGroup(_PluginBase):
                 capped_sites = list(ck.get("capped"))
             if ck.get("unreachable"):
                 unreachable = dict(ck.get("unreachable"))
+            if ck.get("rows"):
+                site_rows = list(ck.get("rows"))
+            cached_skip = int(ck.get("cached_skip") or 0)
             if ck.get("stats"):
                 stats = dict(ck.get("stats"))
             resume_note = (f"本轮为断点续跑：{len(ck_done)} 站沿用上一轮中断前的结果"
@@ -1670,13 +1857,17 @@ class PtSeedGroup(_PluginBase):
             if self._site_daily_limit and remaining.get(name, 0) <= 0:
                 capped_sites.append(
                     f"{name}（近 24 小时 {quota_used.get(name, 0)}/{self._site_daily_limit}）")
+                site_rows.append({"site": name, "status": "capped",
+                                  "result": (f"近 24 小时已辅种 {quota_used.get(name, 0)}/"
+                                             f"{self._site_daily_limit}，本轮不再搜索该站")})
                 logger.info(f"站点保种组：[{name}] 近 24 小时已达每站每日上限，本轮跳过")
                 continue
             site_stats = {"results": 0, "size_skip": 0, "download_fail": 0,
                           "parse_fail": 0, "hash_exists": 0, "sig_miss": 0,
                           "hit": 0, "size_sig_hit": 0, "excluded": 0,
-                          "alt_used": 0, "alt_hit": 0}
+                          "alt_used": 0, "alt_hit": 0, "cached_skip": 0}
             site_searched, site_errors = 0, []
+            site_cached = 0
             hard_fail, soft_empty = 0, 0
             for sample in picks:
                 if self._stop_event and self._stop_event.is_set():
@@ -1689,6 +1880,12 @@ class PtSeedGroup(_PluginBase):
                     capped_sites.append(
                         f"{name}（近 24 小时 {quota_used.get(name, 0)}/{self._site_daily_limit}）")
                     break
+                # 该站此前已辅种过这条种子：直接跳过，省掉一次搜索请求
+                if self.__cache_hit(site_cache, name, sample.get("hash")):
+                    site_stats["cached_skip"] += 1
+                    site_cached += 1
+                    cached_skip += 1
+                    continue
                 keyword = sample.get("keyword") or self.__keyword_of(sample.get("title"))
                 if not keyword:
                     continue
@@ -1782,6 +1979,7 @@ class PtSeedGroup(_PluginBase):
                     if meta["info_hash"] in by_hash:
                         stats["hash_exists"] += 1
                         site_stats["hash_exists"] += 1
+                        self.__cache_mark(site_cache, name, sample.get("hash"))
                         continue
                     hit = by_sig.get(meta["signature"])
                     match_kind = "路径+大小"
@@ -1815,6 +2013,7 @@ class PtSeedGroup(_PluginBase):
                     self.__quota_incr(name)
                     if ok:
                         injected.append(desc)
+                        self.__cache_mark(site_cache, name, sample.get("hash"))
                         per_dl = by_site_dl.setdefault(name, {})
                         per_dl[hit["downloader"]] = per_dl.get(hit["downloader"], 0) + 1
                         self.__hour_incr()
@@ -1861,6 +2060,45 @@ class PtSeedGroup(_PluginBase):
                 if not reasons:
                     reasons.append("无可下载种子")
                 fail_sites.append(f"{name}：{'；'.join(reasons)}")
+            got_n = sum(int(c or 0) for c in (by_site_dl.get(name) or {}).values())
+            dl_parts = " · ".join(f"{dl} {cnt} 个"
+                                  for dl, cnt in (by_site_dl.get(name) or {}).items() if cnt)
+            err_head = (f"搜索异常 {len(site_errors)} 次：{site_errors[0]}；"
+                        if site_errors else "")
+            if name in unreachable:
+                if got_n:
+                    status = "partial"
+                    result = f"已成功 {got_n} 个后掉线：{unreachable[name]}"
+                else:
+                    status = "unreachable"
+                    result = unreachable[name]
+            elif got_n:
+                status, result = "success", f"成功 {got_n} 个（{dl_parts}）"
+            elif not site_searched and site_cached:
+                status = "cached"
+                result = f"该站这条种子此前已辅种过，本轮跳过 {site_cached} 次搜索"
+            elif not site_searched and not site_errors:
+                if self._site_daily_limit and remaining.get(name, 0) <= 0:
+                    status = "capped"
+                    result = (f"近 24 小时已辅种 {quota_used.get(name, 0)}/"
+                              f"{self._site_daily_limit}，本轮不再搜索")
+                else:
+                    status, result = "idle", "本轮未发起搜索"
+            elif not site_stats["results"]:
+                status = "fail"
+                result = (err_head + f"搜索 {site_searched} 次零候选"
+                          f"（疑似 Cookie 失效或站点搜索异常，建议在 MP 站点复核）")
+            else:
+                cats = []
+                for key, label in (("size_skip", "大小不符"), ("sig_miss", "指纹不符"),
+                                   ("download_fail", "下载失败"), ("parse_fail", "解析失败"),
+                                   ("hash_exists", "已存在"), ("excluded", "排除词过滤")):
+                    if site_stats[key]:
+                        cats.append(f"{label} {site_stats[key]}")
+                status = "fail"
+                result = (err_head + f"候选 {site_stats['results']}："
+                          f"{'、'.join(cats) or '无可下载种子'}，无可辅种")
+            site_rows.append({"site": name, "status": status, "result": result})
             ck_done[name] = {"searched": site_searched,
                              "cands": site_stats["results"],
                              "hit": site_stats["hit"]}
@@ -1876,6 +2114,8 @@ class PtSeedGroup(_PluginBase):
                 "capped": capped_sites,
                 "unreachable": unreachable,
                 "stats": stats,
+                "rows": site_rows,
+                "cached_skip": cached_skip,
                 "done": ck_done,
             })
 
@@ -1897,65 +2137,57 @@ class PtSeedGroup(_PluginBase):
                 new_retry.append(item)
             self.save_data("retry", new_retry[:200])
 
-        # 通知只报结论：搜索/命中/成功/失败的次数，加上「哪个站点在哪个下载器成功多少个」
-        summary = (f"搜索 {searched} 次，命中 {len(matched)}，"
-                   f"成功 {len(injected)}，失败 {len(failed)}")
-        detail_lines = []
-        for site_name, per_dl in by_site_dl.items():
-            parts = "、".join(f"{downloader} {count} 个"
-                             for downloader, count in per_dl.items() if count)
-            if parts:
-                detail_lines.append(f"{site_name}：{parts}")
-        if detail_lines:
-            detail = ("\n成功辅种：\n"
-                      + "\n\n".join(f"{i}. {line}"
-                                     for i, line in enumerate(detail_lines, 1)))
-        else:
-            detail = "\n成功辅种：无命中"
-        fail_block = ""
-        if fail_sites:
-            shown = fail_sites[:15]
-            fail_block = ("\n\n失败站点：\n"
-                          + "\n\n".join(f"{i}. {line}"
-                                         for i, line in enumerate(shown, 1)))
-            if len(fail_sites) > len(shown):
-                fail_block += f"\n…另 {len(fail_sites) - len(shown)} 个"
-        cap_block = ""
-        if capped_sites:
-            uniq = list(dict.fromkeys(capped_sites))
-            shown = uniq[:15]
-            cap_block = ("\n\n达每站每日上限跳过：\n"
-                         + "\n\n".join(f"{i}. {line}"
-                                        for i, line in enumerate(shown, 1)))
-            if len(uniq) > len(shown):
-                cap_block += f"\n…另 {len(uniq) - len(shown)} 个"
-        quota_block = ""
-        if self._site_daily_limit:
-            used = [f"{k} {v}/{self._site_daily_limit}"
-                    for k, v in quota_used.items() if v]
-            if used:
-                quota_block = ("\n\n近 24 小时用量：\n"
-                               + "\n\n".join(f"{i}. {line}"
-                                              for i, line in enumerate(used[:10], 1)))
-                if len(used) > 10:
-                    quota_block += f"\n…另 {len(used) - 10} 站"
-        clock_block = f"\n\n校时告警：{clock_warn}" if clock_warn else ""
-        unreach_block = ""
-        if unreachable:
-            shown = list(unreachable.items())[:15]
-            # 中途掉线的站点本轮可能已经辅种成功过，这里补一句，避免和「成功辅种」名单自相矛盾
-            def _unreach_line(name: str, reason: str) -> str:
-                got = sum(int(c or 0) for c in (by_site_dl.get(name) or {}).values())
-                tail = f"（本轮已成功辅种 {got} 个后掉线）" if got else ""
-                return f"{name}：{reason}{tail}"
-            unreach_block = ("\n\n站点不通（已熔断，本轮不再搜索）：\n"
-                             + "\n\n".join(f"{i}. {_unreach_line(k, v)}"
-                                            for i, (k, v) in enumerate(shown, 1)))
-            if len(unreachable) > len(shown):
-                unreach_block += f"\n…另 {len(unreachable) - len(shown)} 个"
-        resume_block = f"\n\n{resume_note}" if resume_note else ""
-        text = (f"{summary}\n{detail}{quota_block}{fail_block}{cap_block}"
-                f"{unreach_block}{clock_block}{resume_block}")
+        # 通知只报结论（几行说清），站点级明细放在插件详情页的表格里
+        finished = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        started = str(ck.get("started") or run_started)
+        counts: Dict[str, int] = {}
+        for row in site_rows:
+            key = str(row.get("status") or "idle")
+            counts[key] = counts.get(key, 0) + 1
+        bad_n = counts.get("unreachable", 0) + counts.get("partial", 0)
+        lines = [f"{started[5:16]} 开始 · {finished[5:16]} 结束",
+                 f"搜索 {searched} 次 · 命中 {len(matched)} · "
+                 f"成功 {len(injected)} · 失败 {len(failed)}"]
+        seg = []
+        if by_site_dl:
+            seg.append(f"成功 {len(by_site_dl)} 站")
+        if counts.get("fail"):
+            seg.append(f"无匹配 {counts['fail']} 站")
+        if bad_n:
+            seg.append(f"不通 {bad_n} 站")
+        if counts.get("capped"):
+            seg.append(f"达上限 {counts['capped']} 站")
+        if cached_skip:
+            seg.append(f"缓存跳过 {cached_skip} 次")
+        if seg:
+            lines.append(" · ".join(seg))
+        if by_site_dl:
+            lines.append("成功站点：" + " · ".join(
+                f"{site_name} {sum(int(c or 0) for c in per_dl.values())}"
+                for site_name, per_dl in by_site_dl.items()))
+        bad_rows = [r for r in site_rows
+                    if str(r.get("status")) in ("fail", "unreachable", "partial")]
+        if bad_rows:
+            shown = bad_rows[:8]
+            tail = (f" 等 {len(bad_rows)} 站" if len(bad_rows) > len(shown) else "")
+            lines.append("问题站点：" + "、".join(
+                f"{r.get('site')}（{self.STATUS_META.get(str(r.get('status')), {}).get('label', '')}）"
+                for r in shown) + tail)
+        if clock_warn:
+            lines.append(f"校时告警：{clock_warn}")
+        if resume_note:
+            lines.append(resume_note)
+        lines.append("站点级明细见「站点保种组」插件页表格")
+        text = "\n".join(lines)
+        self.save_data("last_run", {
+            "time": started,
+            "finished": finished,
+            "summary": {"searched": searched, "matched": len(matched),
+                        "injected": len(injected), "failed": len(failed),
+                        "unreachable": bad_n, "cached_skip": cached_skip},
+            "rows": site_rows,
+        })
+        self.__cache_flush(site_cache)
         self.save_data("run_checkpoint", {})
         self.__record("success" if injected else "info", text)
         if self._notify:
