@@ -228,7 +228,7 @@ class PtSeedGroup(_PluginBase):
     plugin_name = "站点保种组"
     plugin_desc = "读 MP 站点管理里的站点，把站上有、本地也有的种子拉回来一起做种；不依赖站点 api/pieces-hash。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/crossseed.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "zhaoliang"
     author_url = ""
     plugin_config_prefix = "ptseedgroup_"
@@ -286,7 +286,7 @@ class PtSeedGroup(_PluginBase):
             except Exception:
                 self._hourly_limit = 0
             try:
-                self._max_search = int(config.get("max_search") or 120)
+                self._max_search = min(300, max(1, int(config.get("max_search") or 120)))
             except Exception:
                 self._max_search = 120
             raw_daily = config.get("site_daily_limit")
@@ -699,7 +699,7 @@ class PtSeedGroup(_PluginBase):
                             "props": {"model": "max_search", "label": "每轮取样条数",
                                       "placeholder": "120",
                                       "persistent-hint": True,
-                                      "hint": "只决定每轮拿多少条本地种子去各站搜，可调大（如 120~200）；它不改变每站每天上限，一条样本也不会在同站搜多次"},
+                                      "hint": "只决定每轮拿多少条本地种子去各站搜，可调大，上限 300（建议 200~300）；它不改变每站每天上限，一条样本也不会在同站搜多次"},
                         }),
                         col(3, {
                             "component": "VTextField",
@@ -1525,6 +1525,33 @@ class PtSeedGroup(_PluginBase):
             return f"{fallback}，末次错误：{last[:100]}"
         return f"{fallback}（MP 只记 WARNING 未返回数据，多为 API Key/权限问题）"
 
+    def __load_checkpoint(self) -> Dict[str, Any]:
+        """读取上一轮被中断后留下的断点（12 小时内且未标记完成才续跑）。"""
+        try:
+            ck = self.get_data("run_checkpoint") or {}
+        except Exception as err:
+            logger.warn(f"站点保种组：断点读取失败 {err}")
+            return {}
+        if not isinstance(ck, dict) or ck.get("finished"):
+            return {}
+        try:
+            ts = float(ck.get("ts") or 0)
+        except Exception:
+            ts = 0
+        if not ts or time.time() - ts > 12 * 3600:
+            return {}
+        return ck
+
+    def __save_checkpoint(self, payload: Dict[str, Any]) -> None:
+        """每站结束即落盘，进程被 SIGKILL 也能保住已完成站点的统计。"""
+        try:
+            data = dict(payload or {})
+            data["ts"] = float(data.get("ts") or time.time())
+            data["finished"] = False
+            self.save_data("run_checkpoint", data)
+        except Exception as err:
+            logger.warn(f"站点保种组：断点写入失败 {err}")
+
     def __run(self) -> None:
         if not self._sites:
             logger.warn("站点保种组：未选择站点")
@@ -1559,6 +1586,10 @@ class PtSeedGroup(_PluginBase):
             self.__record("warning", "所选站点不在站点管理里")
             return
         # 校时：宿主机时间不准会让站点时间戳校验失败（IYUU 同源问题）
+        # 断点续跑：上一轮被 MP 重启/在线更新强杀时，已完成站点与统计落在这里
+        ck = self.__load_checkpoint()
+        ck_done = ck.get("done") or {}
+        resume_note = ""
         clock_warn = self.__check_clock(sites)
         if clock_warn:
             logger.warn(f"站点保种组：{clock_warn}")
@@ -1599,8 +1630,9 @@ class PtSeedGroup(_PluginBase):
         if not picks:
             logger.info("站点保种组：本轮无需搜索")
             return
-        # 真正开始搜索才记一轮，空跑不消耗「每天最多运行轮数」
-        self.__runs_incr()
+        # 真正开始搜索才记一轮，空跑不消耗「每天最多运行轮数」；续跑不重复计数
+        if not ck_done:
+            self.__runs_incr()
         site_last_inject = {}
         retry_ok_keys, retry_fail_keys = set(), set()
 
@@ -1611,8 +1643,29 @@ class PtSeedGroup(_PluginBase):
         stats = {"results": 0, "no_enclosure": 0, "size_skip": 0, "download_fail": 0,
                  "parse_fail": 0, "hash_exists": 0, "sig_miss": 0, "hit": 0,
                  "size_sig_hit": 0, "inject_fail": 0, "excluded": 0}
+        if ck_done:
+            matched.extend(ck.get("matched") or [])
+            injected.extend(ck.get("injected") or [])
+            failed.extend(ck.get("failed_items") or [])
+            searched = int(ck.get("searched") or 0)
+            if ck.get("by_site_dl"):
+                by_site_dl = dict(ck.get("by_site_dl"))
+            if ck.get("fail_sites"):
+                fail_sites = list(ck.get("fail_sites"))
+            if ck.get("capped"):
+                capped_sites = list(ck.get("capped"))
+            if ck.get("unreachable"):
+                unreachable = dict(ck.get("unreachable"))
+            if ck.get("stats"):
+                stats = dict(ck.get("stats"))
+            resume_note = (f"本轮为断点续跑：{len(ck_done)} 站沿用上一轮中断前的结果"
+                           f"（上一轮开始于 {ck.get('started') or '未知时间'}）")
+            logger.info(f"站点保种组：{resume_note}")
         for site in sites:
             name = site.get("name")
+            if name in ck_done:
+                logger.info(f"站点保种组：[{name}] 上一轮已完成，本次跳过")
+                continue
             # 每站每日上限（滚动 24 小时）：用完就整站跳过，省掉这一站的搜索请求
             if self._site_daily_limit and remaining.get(name, 0) <= 0:
                 capped_sites.append(
@@ -1808,6 +1861,23 @@ class PtSeedGroup(_PluginBase):
                 if not reasons:
                     reasons.append("无可下载种子")
                 fail_sites.append(f"{name}：{'；'.join(reasons)}")
+            ck_done[name] = {"searched": site_searched,
+                             "cands": site_stats["results"],
+                             "hit": site_stats["hit"]}
+            self.__save_checkpoint({
+                "started": ck.get("started") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "ts": ck.get("ts") or time.time(),
+                "searched": searched,
+                "matched": matched,
+                "injected": injected,
+                "failed_items": failed,
+                "by_site_dl": by_site_dl,
+                "fail_sites": fail_sites,
+                "capped": capped_sites,
+                "unreachable": unreachable,
+                "stats": stats,
+                "done": ck_done,
+            })
 
         # 失败队列：本轮重试成功的移出；重试再失败的次数 +1；达到上限自动淘汰
         if self._retry_first:
@@ -1836,18 +1906,27 @@ class PtSeedGroup(_PluginBase):
                              for downloader, count in per_dl.items() if count)
             if parts:
                 detail_lines.append(f"{site_name}：{parts}")
-        detail = "\n".join(detail_lines) or "无命中"
+        if detail_lines:
+            detail = ("\n成功辅种：\n"
+                      + "\n\n".join(f"{i}. {line}"
+                                     for i, line in enumerate(detail_lines, 1)))
+        else:
+            detail = "\n成功辅种：无命中"
         fail_block = ""
         if fail_sites:
             shown = fail_sites[:15]
-            fail_block = "\n\n失败站点：\n" + "\n".join(shown)
+            fail_block = ("\n\n失败站点：\n"
+                          + "\n\n".join(f"{i}. {line}"
+                                         for i, line in enumerate(shown, 1)))
             if len(fail_sites) > len(shown):
                 fail_block += f"\n…另 {len(fail_sites) - len(shown)} 个"
         cap_block = ""
         if capped_sites:
             uniq = list(dict.fromkeys(capped_sites))
             shown = uniq[:15]
-            cap_block = "\n\n达每站每日上限跳过：\n" + "\n".join(shown)
+            cap_block = ("\n\n达每站每日上限跳过：\n"
+                         + "\n\n".join(f"{i}. {line}"
+                                        for i, line in enumerate(shown, 1)))
             if len(uniq) > len(shown):
                 cap_block += f"\n…另 {len(uniq) - len(shown)} 个"
         quota_block = ""
@@ -1855,18 +1934,29 @@ class PtSeedGroup(_PluginBase):
             used = [f"{k} {v}/{self._site_daily_limit}"
                     for k, v in quota_used.items() if v]
             if used:
-                quota_block = "\n\n近 24 小时用量：" + "、".join(used[:10])
+                quota_block = ("\n\n近 24 小时用量：\n"
+                               + "\n\n".join(f"{i}. {line}"
+                                              for i, line in enumerate(used[:10], 1)))
                 if len(used) > 10:
-                    quota_block += f" 等 {len(used)} 站"
+                    quota_block += f"\n…另 {len(used) - 10} 站"
         clock_block = f"\n\n校时告警：{clock_warn}" if clock_warn else ""
         unreach_block = ""
         if unreachable:
             shown = list(unreachable.items())[:15]
+            # 中途掉线的站点本轮可能已经辅种成功过，这里补一句，避免和「成功辅种」名单自相矛盾
+            def _unreach_line(name: str, reason: str) -> str:
+                got = sum(int(c or 0) for c in (by_site_dl.get(name) or {}).values())
+                tail = f"（本轮已成功辅种 {got} 个后掉线）" if got else ""
+                return f"{name}：{reason}{tail}"
             unreach_block = ("\n\n站点不通（已熔断，本轮不再搜索）：\n"
-                             + "\n".join(f"{k}：{v}" for k, v in shown))
+                             + "\n\n".join(f"{i}. {_unreach_line(k, v)}"
+                                            for i, (k, v) in enumerate(shown, 1)))
             if len(unreachable) > len(shown):
                 unreach_block += f"\n…另 {len(unreachable) - len(shown)} 个"
-        text = f"{summary}\n{detail}{quota_block}{fail_block}{cap_block}{unreach_block}{clock_block}"
+        resume_block = f"\n\n{resume_note}" if resume_note else ""
+        text = (f"{summary}\n{detail}{quota_block}{fail_block}{cap_block}"
+                f"{unreach_block}{clock_block}{resume_block}")
+        self.save_data("run_checkpoint", {})
         self.__record("success" if injected else "info", text)
         if self._notify:
             self.post_message(mtype=NotificationType.Plugin,
