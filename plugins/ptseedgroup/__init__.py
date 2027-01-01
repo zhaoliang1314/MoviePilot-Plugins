@@ -813,7 +813,9 @@ class PtSeedGroup(_PluginBase):
 .ptsg-stat-head { display: flex; align-items: center; gap: 4px; }
 .ptsg-stat-label { font-size: .75rem; font-weight: 600; line-height: 1.25; }
 .ptsg-stat-num { margin-top: 6px; font-size: 1.15rem; font-weight: 700; line-height: 1.05;
-  font-variant-numeric: tabular-nums; }
+  font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 2px; }
+.ptsg-stat-unit { font-size: .7rem; font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), .42); }
 .ptsg-updated { color: rgba(var(--v-theme-on-surface), .62); font-size: .75rem; line-height: 1.25; }
 .ptsg-num-info { color: rgb(var(--v-theme-info)); }
 .ptsg-num-success { color: rgb(var(--v-theme-success)); }
@@ -874,20 +876,32 @@ class PtSeedGroup(_PluginBase):
                          "props": {"type": "info", "variant": "tonal",
                                    "text": str(history[-1].get("text") or "")}}]}]
         summary = last.get("summary") or {}
+        counts: Dict[str, int] = {}
+        for row in rows:
+            key = str(row.get("status") or "idle")
+            counts[key] = counts.get(key, 0) + 1
+        # 四个数字卡与表格同口径，均按「站数」统计，避免与表格行数对不上
         metrics = [
-            ("辅种成功", summary.get("injected", 0), "success", "mdi-check-circle"),
-            ("辅种失败", summary.get("failed", 0), "error", "mdi-alert-circle-outline"),
-            ("站点不通", summary.get("unreachable", 0), "warning", "mdi-lan-disconnect"),
-            ("已辅种跳过", summary.get("cached_skip", 0), "grey", "mdi-history"),
+            ("辅种成功", counts.get("success", 0), "success", "mdi-check-circle"),
+            ("辅种失败", counts.get("fail", 0), "error", "mdi-alert-circle-outline"),
+            ("站点不通", counts.get("unreachable", 0) + counts.get("partial", 0),
+             "warning", "mdi-lan-disconnect"),
+            ("已辅种跳过", counts.get("cached", 0), "grey", "mdi-history"),
         ]
         body: List[dict] = [{"component": "div", "props": {"class": "ptsg-stats"},
                              "content": [self.__stat(*m) for m in metrics]}]
         if last.get("time"):
+            detail = [f"搜索 {summary.get('searched', 0)} 次",
+                      f"命中 {summary.get('matched', 0)}",
+                      f"注入成功 {summary.get('injected', 0)} 条"]
+            if summary.get("cached_skip"):
+                detail.append(f"跳过重复搜索 {summary.get('cached_skip')} 次")
+            if counts.get("idle") or counts.get("capped"):
+                detail.append(f"未搜索/已达上限 {counts.get('idle', 0) + counts.get('capped', 0)} 站")
             body.append({"component": "div", "props": {"class": "ptsg-updated"},
                          "text": (f"最近一轮 {last.get('time')} 开始 → "
                                   f"{last.get('finished') or '未结束'} 结束"
-                                  f"（搜索 {summary.get('searched', 0)} 次 · "
-                                  f"命中 {summary.get('matched', 0)}）")})
+                                  f"（{' · '.join(detail)}）")})
         rows.sort(key=lambda r: (
             self.STATUS_META.get(str(r.get("status")),
                                  self.STATUS_META["idle"])["rank"], str(r.get("site") or "")))
@@ -935,7 +949,8 @@ class PtSeedGroup(_PluginBase):
                 {"component": "VIcon", "props": {"size": "x-small", "color": tone}, "text": icon},
                 {"component": "span", "props": {"class": "ptsg-stat-label"}, "text": label}]},
             {"component": "div", "props": {"class": "ptsg-stat-num ptsg-num-" + tone},
-             "text": str(value)}]}
+             "content": [{"component": "span", "text": str(value)},
+                         {"component": "span", "props": {"class": "ptsg-stat-unit"}, "text": "站"}]}]}
 
     # ---- 站点级「已辅种」缓存：某条种子在某站辅种过，之后不再向该站搜这条 ----
     CACHE_TTL_DAYS = 180
